@@ -1,0 +1,423 @@
+"""
+Command Center WebSocket Transport Server - Milestone 1
+
+Standalone transport infrastructure only. This server does not import or call
+any certified screener, bridge, renderer, Wix endpoint, or trading logic.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import signal
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Dict, Iterable, Optional, Set
+
+import websockets
+from websockets.exceptions import ConnectionClosed
+
+
+PROTOCOL_VERSION = "websocket_protocol_v1"
+TRANSPORT_VERSION = "transport_m2_railway_ready"
+DEFAULT_HOST = os.environ.get("HOST", "127.0.0.1")
+DEFAULT_PORT = int(os.environ.get("PORT", "8765"))
+HEARTBEAT_SECONDS = 15
+PUBLISH_KEY = os.environ.get("EMS_WS_PUBLISH_KEY", "").strip()
+ALLOWED_CHANNELS_ENV = os.environ.get("EMS_WS_ALLOWED_CHANNELS", "").strip()
+
+
+CHANNELS: Dict[str, Dict[str, str]] = {
+    "market_leaders": {"authority": "Tier 2 / Market Leaders"},
+    "raw_ignition": {"authority": "Jump Detector / Filtered Jump Detector delivery path"},
+    "ignition_continuation": {"authority": "Momentum Engine"},
+    "momentum_watchlist": {"authority": "Higher High Quality Filter"},
+    "high_of_day": {"authority": "High-of-Day Intelligence"},
+    "vwap": {"authority": "VWAP Intelligence"},
+}
+
+if ALLOWED_CHANNELS_ENV:
+    allowed_channels = {
+        channel.strip()
+        for channel in ALLOWED_CHANNELS_ENV.split(",")
+        if channel.strip()
+    }
+    CHANNELS = {
+        channel: metadata
+        for channel, metadata in CHANNELS.items()
+        if channel in allowed_channels
+    }
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def encode(message: Dict[str, Any]) -> str:
+    return json.dumps(message, separators=(",", ":"), ensure_ascii=False)
+
+
+@dataclass
+class LatestPayload:
+    channel: str
+    sequence: int
+    session_date: str
+    payload_version: str
+    payload: Any
+    received_ts: str
+
+
+@dataclass
+class TransportDiagnostics:
+    active_connections: int = 0
+    messages_received: int = 0
+    messages_sent: int = 0
+    malformed_messages: int = 0
+    unknown_channels: int = 0
+    duplicate_subscriptions: int = 0
+    payload_updates: int = 0
+    subscribe_requests: int = 0
+    unsubscribe_requests: int = 0
+    heartbeat_sent: int = 0
+    reconnect_count: int = 0
+    latest_sequence: Dict[str, int] = field(default_factory=dict)
+    latest_payload_ts: Dict[str, str] = field(default_factory=dict)
+
+    def snapshot(self) -> Dict[str, Any]:
+        return {
+            "active_connections": self.active_connections,
+            "messages_received": self.messages_received,
+            "messages_sent": self.messages_sent,
+            "malformed_messages": self.malformed_messages,
+            "unknown_channels": self.unknown_channels,
+            "duplicate_subscriptions": self.duplicate_subscriptions,
+            "payload_updates": self.payload_updates,
+            "subscribe_requests": self.subscribe_requests,
+            "unsubscribe_requests": self.unsubscribe_requests,
+            "heartbeat_sent": self.heartbeat_sent,
+            "reconnect_count": self.reconnect_count,
+            "latest_sequence": dict(self.latest_sequence),
+            "latest_payload_ts": dict(self.latest_payload_ts),
+        }
+
+
+class ChannelRegistry:
+    def __init__(self, channels: Dict[str, Dict[str, str]]) -> None:
+        self._channels = dict(channels)
+
+    def exists(self, channel: str) -> bool:
+        return channel in self._channels
+
+    def all_channels(self) -> Dict[str, Dict[str, str]]:
+        return dict(self._channels)
+
+    def validate_many(self, channels: Iterable[str]) -> tuple[list[str], list[str]]:
+        valid: list[str] = []
+        invalid: list[str] = []
+        for channel in channels:
+            if self.exists(channel):
+                valid.append(channel)
+            else:
+                invalid.append(channel)
+        return valid, invalid
+
+
+class SequenceManager:
+    def __init__(self) -> None:
+        self._sequences: Dict[str, int] = {channel: 0 for channel in CHANNELS}
+
+    def next(self, channel: str) -> int:
+        self._sequences[channel] = self._sequences.get(channel, 0) + 1
+        return self._sequences[channel]
+
+    def snapshot(self) -> Dict[str, int]:
+        return dict(self._sequences)
+
+
+class LatestPayloadCache:
+    def __init__(self) -> None:
+        self._payloads: Dict[str, LatestPayload] = {}
+
+    def set(self, payload: LatestPayload) -> None:
+        self._payloads[payload.channel] = payload
+
+    def get(self, channel: str) -> Optional[LatestPayload]:
+        return self._payloads.get(channel)
+
+    def snapshot(self) -> Dict[str, Dict[str, Any]]:
+        return {
+            channel: {
+                "sequence": item.sequence,
+                "session_date": item.session_date,
+                "payload_version": item.payload_version,
+                "received_ts": item.received_ts,
+            }
+            for channel, item in self._payloads.items()
+        }
+
+
+@dataclass(eq=False)
+class ClientConnection:
+    websocket: Any
+    client_id: str
+    subscribed_channels: Set[str] = field(default_factory=set)
+
+
+class WebSocketTransportServer:
+    def __init__(self) -> None:
+        self.registry = ChannelRegistry(CHANNELS)
+        self.sequences = SequenceManager()
+        self.cache = LatestPayloadCache()
+        self.diagnostics = TransportDiagnostics()
+        self.clients: Set[ClientConnection] = set()
+
+    async def handler(self, websocket: Any) -> None:
+        client = ClientConnection(websocket=websocket, client_id=f"client-{id(websocket)}")
+        self.clients.add(client)
+        self.diagnostics.active_connections = len(self.clients)
+        self.diagnostics.reconnect_count += 1
+        await self.send(client, {"type": "connection_ack", "server_ts": utc_now(), "channels": self.registry.all_channels()})
+
+        heartbeat_task = asyncio.create_task(self.heartbeat_loop(client))
+        try:
+            async for raw_message in websocket:
+                self.diagnostics.messages_received += 1
+                await self.process_message(client, raw_message)
+        except ConnectionClosed:
+            pass
+        finally:
+            heartbeat_task.cancel()
+            self.clients.discard(client)
+            self.diagnostics.active_connections = len(self.clients)
+
+    async def process_message(self, client: ClientConnection, raw_message: str) -> None:
+        try:
+            message = json.loads(raw_message)
+        except json.JSONDecodeError:
+            self.diagnostics.malformed_messages += 1
+            await self.send_error(client, "MALFORMED_MESSAGE", "Message was not valid JSON.")
+            return
+
+        message_type = message.get("type")
+        if message_type == "subscribe":
+            await self.subscribe(client, message.get("channels", []))
+        elif message_type == "unsubscribe":
+            await self.unsubscribe(client, message.get("channels", []))
+        elif message_type == "publish":
+            await self.publish(client, message)
+        elif message_type == "get_diagnostics":
+            await self.send(client, {"type": "diagnostics", "server_ts": utc_now(), "metrics": self.diagnostics.snapshot(), "cache": self.cache.snapshot()})
+        elif message_type == "get_latest":
+            await self.send_latest(client, message.get("channel"))
+        else:
+            self.diagnostics.malformed_messages += 1
+            await self.send_error(client, "UNKNOWN_MESSAGE_TYPE", f"Unsupported message type: {message_type}")
+
+    async def subscribe(self, client: ClientConnection, channels: Any) -> None:
+        self.diagnostics.subscribe_requests += 1
+        if not isinstance(channels, list):
+            await self.send_error(client, "MALFORMED_MESSAGE", "Subscribe requires a channels list.")
+            return
+
+        valid, invalid = self.registry.validate_many(str(channel) for channel in channels)
+        if invalid:
+            self.diagnostics.unknown_channels += len(invalid)
+
+        duplicates = [channel for channel in valid if channel in client.subscribed_channels]
+        self.diagnostics.duplicate_subscriptions += len(duplicates)
+        client.subscribed_channels.update(valid)
+
+        await self.send(
+            client,
+            {
+                "type": "subscription_ack",
+                "channels": sorted(client.subscribed_channels),
+                "invalid_channels": invalid,
+                "server_ts": utc_now(),
+            },
+        )
+
+        for channel in valid:
+            await self.send_latest(client, channel)
+
+    async def unsubscribe(self, client: ClientConnection, channels: Any) -> None:
+        self.diagnostics.unsubscribe_requests += 1
+        if not isinstance(channels, list):
+            await self.send_error(client, "MALFORMED_MESSAGE", "Unsubscribe requires a channels list.")
+            return
+
+        for channel in channels:
+            client.subscribed_channels.discard(str(channel))
+
+        await self.send(client, {"type": "unsubscribe_ack", "channels": sorted(client.subscribed_channels), "server_ts": utc_now()})
+
+    async def publish(self, client: ClientConnection, message: Dict[str, Any]) -> None:
+        channel = str(message.get("channel", ""))
+        if not self.registry.exists(channel):
+            self.diagnostics.unknown_channels += 1
+            await self.send_error(client, "CHANNEL_NOT_FOUND", f"Unknown channel: {channel}", channel=channel)
+            return
+
+        if PUBLISH_KEY and message.get("publish_key") != PUBLISH_KEY:
+            self.diagnostics.malformed_messages += 1
+            await self.send_error(client, "UNAUTHORIZED_PUBLISH", "Publish key was missing or invalid.", channel=channel)
+            return
+
+        sequence = self.sequences.next(channel)
+        received_ts = utc_now()
+        payload = LatestPayload(
+            channel=channel,
+            sequence=sequence,
+            session_date=str(message.get("session_date") or utc_now()[:10]),
+            payload_version=str(message.get("payload_version") or "existing_feed_schema"),
+            payload=message.get("payload"),
+            received_ts=received_ts,
+        )
+        self.cache.set(payload)
+        self.diagnostics.payload_updates += 1
+        self.diagnostics.latest_sequence[channel] = sequence
+        self.diagnostics.latest_payload_ts[channel] = payload.received_ts
+
+        envelope = self.feed_envelope(payload)
+        await self.broadcast(channel, envelope)
+        await self.send(
+            client,
+            {
+                "type": "publish_ack",
+                "channel": channel,
+                "sequence": sequence,
+                "received_ts": received_ts,
+                "payload_version": payload.payload_version,
+            },
+        )
+
+    async def send_latest(self, client: ClientConnection, channel: Any) -> None:
+        if channel is None:
+            return
+        channel = str(channel)
+        if not self.registry.exists(channel):
+            self.diagnostics.unknown_channels += 1
+            await self.send_error(client, "CHANNEL_NOT_FOUND", f"Unknown channel: {channel}", channel=channel)
+            return
+        payload = self.cache.get(channel)
+        if payload is None:
+            await self.send_error(client, "PAYLOAD_UNAVAILABLE", f"No latest payload for channel: {channel}", channel=channel)
+            return
+        await self.send(client, self.feed_envelope(payload))
+
+    def feed_envelope(self, payload: LatestPayload) -> Dict[str, Any]:
+        return {
+            "type": "feed_update",
+            "channel": payload.channel,
+            "protocol_version": PROTOCOL_VERSION,
+            "transport_version": TRANSPORT_VERSION,
+            "payload_version": payload.payload_version,
+            "session_date": payload.session_date,
+            "sequence": payload.sequence,
+            "server_ts": utc_now(),
+            "received_ts": payload.received_ts,
+            "payload": payload.payload,
+        }
+
+    async def broadcast(self, channel: str, message: Dict[str, Any]) -> None:
+        targets = [client for client in self.clients if channel in client.subscribed_channels]
+        for client in targets:
+            await self.send(client, message)
+
+    async def send(self, client: ClientConnection, message: Dict[str, Any]) -> None:
+        await client.websocket.send(encode(message))
+        self.diagnostics.messages_sent += 1
+
+    async def send_error(self, client: ClientConnection, code: str, message: str, channel: Optional[str] = None) -> None:
+        await self.send(
+            client,
+            {
+                "type": "transport_error",
+                "channel": channel,
+                "code": code,
+                "message": message,
+                "server_ts": utc_now(),
+            },
+        )
+
+    async def heartbeat_loop(self, client: ClientConnection) -> None:
+        try:
+            while True:
+                await asyncio.sleep(HEARTBEAT_SECONDS)
+                await self.send(client, {"type": "heartbeat", "server_ts": utc_now()})
+                self.diagnostics.heartbeat_sent += 1
+        except asyncio.CancelledError:
+            return
+
+
+async def run_server(host: str, port: int) -> None:
+    transport = WebSocketTransportServer()
+    stop_event = asyncio.Event()
+
+    def stop() -> None:
+        stop_event.set()
+
+    try:
+        asyncio.get_running_loop().add_signal_handler(signal.SIGINT, stop)
+        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop)
+    except NotImplementedError:
+        pass
+
+    async with websockets.serve(transport.handler, host, port):
+        print(f"[{utc_now()}] WebSocket transport server listening on ws://{host}:{port}")
+        print(f"[{utc_now()}] Channels: {', '.join(CHANNELS)}")
+        await stop_event.wait()
+
+
+def self_test() -> None:
+    registry = ChannelRegistry(CHANNELS)
+    assert registry.exists("market_leaders")
+    valid, invalid = registry.validate_many(["market_leaders", "bad_channel"])
+    assert valid == ["market_leaders"]
+    assert invalid == ["bad_channel"]
+
+    sequences = SequenceManager()
+    assert sequences.next("market_leaders") == 1
+    assert sequences.next("market_leaders") == 2
+    assert sequences.next("vwap") == 1
+
+    cache = LatestPayloadCache()
+    payload = LatestPayload(
+        channel="market_leaders",
+        sequence=1,
+        session_date="2026-07-12",
+        payload_version="test",
+        payload={"rows": []},
+        received_ts=utc_now(),
+    )
+    cache.set(payload)
+    assert cache.get("market_leaders") is payload
+
+    transport = WebSocketTransportServer()
+    envelope = transport.feed_envelope(payload)
+    assert envelope["channel"] == "market_leaders"
+    assert envelope["payload"] == {"rows": []}
+    assert envelope["sequence"] == 1
+    print("SELF TEST PASS")
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Command Center WebSocket Transport Server - Milestone 1")
+    parser.add_argument("--host", default=DEFAULT_HOST, help="Host to bind. Default is localhost only.")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="Port to bind.")
+    parser.add_argument("--self-test", action="store_true", help="Run internal transport component checks and exit.")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    if args.self_test:
+        self_test()
+        return
+    asyncio.run(run_server(args.host, args.port))
+
+
+if __name__ == "__main__":
+    main()
