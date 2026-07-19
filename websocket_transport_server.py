@@ -36,6 +36,7 @@ CHANNELS: Dict[str, Dict[str, str]] = {
     "momentum_watchlist": {"authority": "Higher High Quality Filter"},
     "high_of_day": {"authority": "High-of-Day Intelligence"},
     "vwap": {"authority": "VWAP Intelligence"},
+    "ems_attention_dev": {"authority": "EMS Attention synthetic development only"},
 }
 
 if ALLOWED_CHANNELS_ENV:
@@ -280,7 +281,7 @@ class WebSocketTransportServer:
         self.diagnostics.latest_sequence[channel] = sequence
         self.diagnostics.latest_payload_ts[channel] = payload.received_ts
 
-        envelope = self.feed_envelope(payload)
+        envelope = self.feed_envelope(payload, delivery_mode="LIVE_UPDATE")
         await self.broadcast(channel, envelope)
         await self.send(
             client,
@@ -305,9 +306,11 @@ class WebSocketTransportServer:
         if payload is None:
             await self.send_error(client, "PAYLOAD_UNAVAILABLE", f"No latest payload for channel: {channel}", channel=channel)
             return
-        await self.send(client, self.feed_envelope(payload))
+        await self.send(client, self.feed_envelope(payload, delivery_mode="SNAPSHOT_REPLAY"))
 
-    def feed_envelope(self, payload: LatestPayload) -> Dict[str, Any]:
+    def feed_envelope(self, payload: LatestPayload, delivery_mode: str = "LIVE_UPDATE") -> Dict[str, Any]:
+        if delivery_mode not in {"LIVE_UPDATE", "SNAPSHOT_REPLAY"}:
+            raise ValueError(f"invalid delivery mode: {delivery_mode}")
         return {
             "type": "feed_update",
             "channel": payload.channel,
@@ -318,6 +321,7 @@ class WebSocketTransportServer:
             "sequence": payload.sequence,
             "server_ts": utc_now(),
             "received_ts": payload.received_ts,
+            "delivery_mode": delivery_mode,
             "payload": payload.payload,
         }
 
@@ -374,6 +378,7 @@ async def run_server(host: str, port: int) -> None:
 def self_test() -> None:
     registry = ChannelRegistry(CHANNELS)
     assert registry.exists("market_leaders")
+    assert registry.exists("ems_attention_dev")
     valid, invalid = registry.validate_many(["market_leaders", "bad_channel"])
     assert valid == ["market_leaders"]
     assert invalid == ["bad_channel"]
@@ -396,10 +401,13 @@ def self_test() -> None:
     assert cache.get("market_leaders") is payload
 
     transport = WebSocketTransportServer()
-    envelope = transport.feed_envelope(payload)
+    envelope = transport.feed_envelope(payload, delivery_mode="LIVE_UPDATE")
     assert envelope["channel"] == "market_leaders"
     assert envelope["payload"] == {"rows": []}
     assert envelope["sequence"] == 1
+    assert envelope["delivery_mode"] == "LIVE_UPDATE"
+    replay = transport.feed_envelope(payload, delivery_mode="SNAPSHOT_REPLAY")
+    assert replay["delivery_mode"] == "SNAPSHOT_REPLAY"
     print("SELF TEST PASS")
 
 
