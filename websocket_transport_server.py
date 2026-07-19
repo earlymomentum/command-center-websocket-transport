@@ -37,6 +37,8 @@ CHANNELS: Dict[str, Dict[str, str]] = {
     "high_of_day": {"authority": "High-of-Day Intelligence"},
     "vwap": {"authority": "VWAP Intelligence"},
     "ems_attention_dev": {"authority": "EMS Attention synthetic development only"},
+    "ems_attention_stage": {"authority": "EMS Attention real-source internal validation only"},
+    "attention_events": {"authority": "EMS Attention production lifecycle authority"},
 }
 
 if ALLOWED_CHANNELS_ENV:
@@ -379,6 +381,8 @@ def self_test() -> None:
     registry = ChannelRegistry(CHANNELS)
     assert registry.exists("market_leaders")
     assert registry.exists("ems_attention_dev")
+    assert registry.exists("ems_attention_stage")
+    assert registry.exists("attention_events")
     valid, invalid = registry.validate_many(["market_leaders", "bad_channel"])
     assert valid == ["market_leaders"]
     assert invalid == ["bad_channel"]
