@@ -39,6 +39,7 @@ CHANNELS: Dict[str, Dict[str, str]] = {
     "ems_attention_dev": {"authority": "EMS Attention synthetic development only"},
     "ems_attention_stage": {"authority": "EMS Attention real-source internal validation only"},
     "attention_events": {"authority": "EMS Attention production lifecycle authority"},
+    "attention_audio_events": {"authority": "EMS Attention browser audio mirror authority"},
 }
 
 if ALLOWED_CHANNELS_ENV:
