@@ -31,6 +31,7 @@ ALLOWED_CHANNELS_ENV = os.environ.get("EMS_WS_ALLOWED_CHANNELS", "").strip()
 
 CHANNELS: Dict[str, Dict[str, str]] = {
     "market_leaders": {"authority": "Tier 2 / Market Leaders"},
+    "market_leaders_ws_shadow": {"authority": "Tier 2 Polygon WebSocket Market Leaders shadow"},
     "raw_ignition": {"authority": "Jump Detector / Filtered Jump Detector delivery path"},
     "ignition_continuation": {"authority": "Momentum Engine"},
     "momentum_watchlist": {"authority": "Higher High Quality Filter"},
