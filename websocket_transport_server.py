@@ -25,6 +25,7 @@ TRANSPORT_VERSION = "transport_m2_railway_ready"
 DEFAULT_HOST = os.environ.get("HOST", "127.0.0.1")
 DEFAULT_PORT = int(os.environ.get("PORT", "8765"))
 HEARTBEAT_SECONDS = 15
+RENDER_ACK_TTL_SECONDS = 45.0
 PUBLISH_KEY = os.environ.get("EMS_WS_PUBLISH_KEY", "").strip()
 ALLOWED_CHANNELS_ENV = os.environ.get("EMS_WS_ALLOWED_CHANNELS", "").strip()
 
@@ -87,6 +88,11 @@ class TransportDiagnostics:
     unsubscribe_requests: int = 0
     heartbeat_sent: int = 0
     reconnect_count: int = 0
+    render_ack_requests: int = 0
+    render_acks_forwarded: int = 0
+    render_acks_rejected: int = 0
+    render_dwell_acks_forwarded: int = 0
+    render_dwell_acks_rejected: int = 0
     latest_sequence: Dict[str, int] = field(default_factory=dict)
     latest_payload_ts: Dict[str, str] = field(default_factory=dict)
 
@@ -103,6 +109,11 @@ class TransportDiagnostics:
             "unsubscribe_requests": self.unsubscribe_requests,
             "heartbeat_sent": self.heartbeat_sent,
             "reconnect_count": self.reconnect_count,
+            "render_ack_requests": self.render_ack_requests,
+            "render_acks_forwarded": self.render_acks_forwarded,
+            "render_acks_rejected": self.render_acks_rejected,
+            "render_dwell_acks_forwarded": self.render_dwell_acks_forwarded,
+            "render_dwell_acks_rejected": self.render_dwell_acks_rejected,
             "latest_sequence": dict(self.latest_sequence),
             "latest_payload_ts": dict(self.latest_payload_ts),
         }
@@ -170,6 +181,17 @@ class ClientConnection:
     subscribed_channels: Set[str] = field(default_factory=set)
 
 
+@dataclass
+class PendingRenderAck:
+    publisher: ClientConnection
+    channel: str
+    render_event_id: str
+    source_event_id: str
+    surface: str
+    created_at: float
+    dom_committed: bool = False
+
+
 class WebSocketTransportServer:
     def __init__(self) -> None:
         self.registry = ChannelRegistry(CHANNELS)
@@ -177,6 +199,7 @@ class WebSocketTransportServer:
         self.cache = LatestPayloadCache()
         self.diagnostics = TransportDiagnostics()
         self.clients: Set[ClientConnection] = set()
+        self.pending_render_acks: Dict[str, PendingRenderAck] = {}
 
     async def handler(self, websocket: Any) -> None:
         client = ClientConnection(websocket=websocket, client_id=f"client-{id(websocket)}")
@@ -195,6 +218,11 @@ class WebSocketTransportServer:
         finally:
             heartbeat_task.cancel()
             self.clients.discard(client)
+            self.pending_render_acks = {
+                event_id: pending
+                for event_id, pending in self.pending_render_acks.items()
+                if pending.publisher is not client
+            }
             self.diagnostics.active_connections = len(self.clients)
 
     async def process_message(self, client: ClientConnection, raw_message: str) -> None:
@@ -212,6 +240,10 @@ class WebSocketTransportServer:
             await self.unsubscribe(client, message.get("channels", []))
         elif message_type == "publish":
             await self.publish(client, message)
+        elif message_type == "render_ack":
+            await self.render_ack(client, message)
+        elif message_type == "render_dwell_ack":
+            await self.render_dwell_ack(client, message)
         elif message_type == "get_diagnostics":
             await self.send(client, {"type": "diagnostics", "server_ts": utc_now(), "metrics": self.diagnostics.snapshot(), "cache": self.cache.snapshot()})
         elif message_type == "get_latest":
@@ -270,6 +302,23 @@ class WebSocketTransportServer:
             await self.send_error(client, "UNAUTHORIZED_PUBLISH", "Publish key was missing or invalid.", channel=channel)
             return
 
+        self.expire_render_acks()
+        require_render_ack = message.get("require_render_ack") is True
+        render_event_id = str(message.get("render_event_id") or "")
+        source_event_id = str(message.get("source_event_id") or "")
+        render_ack_surface = str(message.get("render_ack_surface") or "")
+        if require_render_ack and not all(
+            (render_event_id, source_event_id, render_ack_surface)
+        ):
+            self.diagnostics.malformed_messages += 1
+            await self.send_error(
+                client,
+                "MALFORMED_RENDER_ACK_REQUEST",
+                "Render acknowledgement requires render_event_id, source_event_id, and render_ack_surface.",
+                channel=channel,
+            )
+            return
+
         sequence = self.sequences.next(channel)
         received_ts = utc_now()
         payload = LatestPayload(
@@ -286,7 +335,16 @@ class WebSocketTransportServer:
         self.diagnostics.latest_payload_ts[channel] = payload.received_ts
 
         envelope = self.feed_envelope(payload, delivery_mode="LIVE_UPDATE")
-        await self.broadcast(channel, envelope)
+        if require_render_ack:
+            self.pending_render_acks[render_event_id] = PendingRenderAck(
+                publisher=client,
+                channel=channel,
+                render_event_id=render_event_id,
+                source_event_id=source_event_id,
+                surface=render_ack_surface,
+                created_at=asyncio.get_running_loop().time(),
+            )
+            self.diagnostics.render_ack_requests += 1
         await self.send(
             client,
             {
@@ -295,8 +353,133 @@ class WebSocketTransportServer:
                 "sequence": sequence,
                 "received_ts": received_ts,
                 "payload_version": payload.payload_version,
+                "render_ack_required": require_render_ack,
+                "render_event_id": render_event_id or None,
             },
         )
+        # The publisher waits for publish_ack before it starts waiting for the
+        # browser render_ack. Enqueue publish_ack first so a very fast browser
+        # cannot race the two acknowledgements and have its render_ack skipped.
+        await self.broadcast(channel, envelope)
+
+    def expire_render_acks(self) -> None:
+        now = asyncio.get_running_loop().time()
+        self.pending_render_acks = {
+            event_id: pending
+            for event_id, pending in self.pending_render_acks.items()
+            if now - pending.created_at <= RENDER_ACK_TTL_SECONDS
+            and pending.publisher in self.clients
+        }
+
+    async def render_ack(
+        self,
+        client: ClientConnection,
+        message: Dict[str, Any],
+    ) -> None:
+        self.expire_render_acks()
+        channel = str(message.get("channel") or "")
+        render_event_id = str(message.get("render_event_id") or "")
+        source_event_id = str(message.get("source_event_id") or "")
+        surface = str(message.get("surface") or "")
+        pending = self.pending_render_acks.get(render_event_id)
+        if (
+            pending is None
+            or pending.dom_committed
+            or channel not in client.subscribed_channels
+            or channel != pending.channel
+            or source_event_id != pending.source_event_id
+            or surface != pending.surface
+        ):
+            self.diagnostics.render_acks_rejected += 1
+            await self.send_error(
+                client,
+                "RENDER_ACK_NOT_PENDING",
+                "No matching live render acknowledgement request is pending.",
+                channel=channel or None,
+            )
+            return
+
+        acknowledgement = {
+            "type": "render_ack",
+            "channel": channel,
+            "render_event_id": render_event_id,
+            "source_event_id": source_event_id,
+            "surface": surface,
+            "session_date": message.get("session_date"),
+            "dom_committed_ts": message.get("dom_committed_ts"),
+            "browser_received_ts": message.get("browser_received_ts"),
+            "server_received_ts": message.get("server_received_ts"),
+            "row_state": message.get("row_state"),
+            "server_ts": utc_now(),
+        }
+        await self.send(pending.publisher, acknowledgement)
+        await self.send(
+            client,
+            {
+                "type": "render_ack_receipt",
+                "channel": channel,
+                "render_event_id": render_event_id,
+                "server_ts": utc_now(),
+            },
+        )
+        pending.dom_committed = True
+        self.diagnostics.render_acks_forwarded += 1
+
+    async def render_dwell_ack(
+        self,
+        client: ClientConnection,
+        message: Dict[str, Any],
+    ) -> None:
+        self.expire_render_acks()
+        channel = str(message.get("channel") or "")
+        render_event_id = str(message.get("render_event_id") or "")
+        source_event_id = str(message.get("source_event_id") or "")
+        surface = str(message.get("surface") or "")
+        pending = self.pending_render_acks.get(render_event_id)
+        if (
+            pending is None
+            or not pending.dom_committed
+            or channel not in client.subscribed_channels
+            or channel != pending.channel
+            or source_event_id != pending.source_event_id
+            or surface != pending.surface
+        ):
+            self.diagnostics.render_dwell_acks_rejected += 1
+            await self.send_error(
+                client,
+                "RENDER_DWELL_ACK_NOT_PENDING",
+                "No matching committed render acknowledgement is pending.",
+                channel=channel or None,
+            )
+            return
+
+        acknowledgement = {
+            "type": "render_dwell_ack",
+            "channel": channel,
+            "render_event_id": render_event_id,
+            "source_event_id": source_event_id,
+            "surface": surface,
+            "session_date": message.get("session_date"),
+            "dwell_completed_ts": message.get("dwell_completed_ts"),
+            "active_until_ts": message.get("active_until_ts"),
+            "dwell_elapsed_ms": message.get("dwell_elapsed_ms"),
+            "browser_visible_ms": message.get("browser_visible_ms"),
+            "row_present": message.get("row_present"),
+            "row_state": message.get("row_state"),
+            "server_ts": utc_now(),
+        }
+        await self.send(pending.publisher, acknowledgement)
+        await self.send(
+            client,
+            {
+                "type": "render_dwell_ack_receipt",
+                "channel": channel,
+                "render_event_id": render_event_id,
+                "server_ts": utc_now(),
+            },
+        )
+        self.pending_render_acks.pop(render_event_id, None)
+        self.diagnostics.render_dwell_acks_forwarded += 1
 
     async def send_latest(self, client: ClientConnection, channel: Any) -> None:
         if channel is None:
