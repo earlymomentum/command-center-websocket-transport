@@ -9,12 +9,17 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 import signal
+import uuid
+from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Dict, Iterable, Optional, Set
+from zoneinfo import ZoneInfo
 
 import websockets
 from websockets.exceptions import ConnectionClosed
@@ -22,6 +27,8 @@ from websockets.exceptions import ConnectionClosed
 
 PROTOCOL_VERSION = "websocket_protocol_v1"
 TRANSPORT_VERSION = "transport_m2_railway_ready"
+PHASE2_RECEIPT_SCHEMA_VERSION = "ems_unified_lifecycle_receipt_v2"
+PHASE2_TRANSPORT_VERSION = "transport_phase2_v2"
 DEFAULT_HOST = os.environ.get("HOST", "127.0.0.1")
 DEFAULT_PORT = int(os.environ.get("PORT", "8765"))
 HEARTBEAT_SECONDS = 15
@@ -42,6 +49,7 @@ CHANNELS: Dict[str, Dict[str, str]] = {
     "ems_attention_stage": {"authority": "EMS Attention real-source internal validation only"},
     "attention_events": {"authority": "EMS Attention production lifecycle authority"},
     "attention_audio_events": {"authority": "EMS Attention browser audio mirror authority"},
+    "phase2_receipts": {"authority": "EMS Unified Lifecycle Phase 2 transport receipts"},
 }
 
 if ALLOWED_CHANNELS_ENV:
@@ -59,6 +67,23 @@ if ALLOWED_CHANNELS_ENV:
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def phase2_timestamp(value: Any) -> Optional[datetime]:
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            return None
+        return parsed
+    except (TypeError, ValueError):
+        return None
+
+
+def ems_session_date() -> str:
+    current = datetime.now(ZoneInfo("America/Denver"))
+    if current.hour < 2:
+        current = current.replace(tzinfo=None) - timedelta(days=1)
+    return current.date().isoformat()
 
 
 def encode(message: Dict[str, Any]) -> str:
@@ -192,6 +217,29 @@ class PendingRenderAck:
     dom_committed: bool = False
 
 
+@dataclass
+class RendererPresence:
+    page: str
+    surface: str
+    browser_instance_id: str
+    renderer_version: str
+    client: ClientConnection
+    observed_at: float
+
+
+@dataclass
+class HighlightCommit:
+    page: str
+    surface: str
+    browser_instance_id: str
+    source_event_id: str
+    unified_event_id: str
+    payload_hash: str
+    alert_class: str
+    committed_at: str
+    observed_at: float
+
+
 class WebSocketTransportServer:
     def __init__(self) -> None:
         self.registry = ChannelRegistry(CHANNELS)
@@ -200,13 +248,18 @@ class WebSocketTransportServer:
         self.diagnostics = TransportDiagnostics()
         self.clients: Set[ClientConnection] = set()
         self.pending_render_acks: Dict[str, PendingRenderAck] = {}
+        self.server_instance_id = f"railway_{uuid.uuid4().hex}"
+        self.source_file_sha256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+        self.renderer_presence: Dict[tuple[str, str, str], RendererPresence] = {}
+        self.highlight_commits: Dict[tuple[str, str, str, str, str], HighlightCommit] = {}
+        self.receipt_history: deque[Dict[str, Any]] = deque(maxlen=10000)
 
     async def handler(self, websocket: Any) -> None:
         client = ClientConnection(websocket=websocket, client_id=f"client-{id(websocket)}")
         self.clients.add(client)
         self.diagnostics.active_connections = len(self.clients)
         self.diagnostics.reconnect_count += 1
-        await self.send(client, {"type": "connection_ack", "server_ts": utc_now(), "channels": self.registry.all_channels()})
+        await self.send(client, {"type": "connection_ack", "server_ts": utc_now(), "channels": self.registry.all_channels(), "server_instance_id": self.server_instance_id, "phase2_transport_version": PHASE2_TRANSPORT_VERSION})
 
         heartbeat_task = asyncio.create_task(self.heartbeat_loop(client))
         try:
@@ -244,6 +297,16 @@ class WebSocketTransportServer:
             await self.render_ack(client, message)
         elif message_type == "render_dwell_ack":
             await self.render_dwell_ack(client, message)
+        elif message_type == "renderer_presence":
+            await self.renderer_presence_message(client, message)
+        elif message_type == "presentation_receipt":
+            await self.presentation_receipt(client, message)
+        elif message_type == "audio_controller_receipt":
+            await self.audio_controller_receipt(client, message)
+        elif message_type == "batch_render_receipts":
+            await self.batch_render_receipts(client, message)
+        elif message_type == "get_phase2_receipts":
+            await self.send(client, {"type": "phase2_receipt_batch", "server_instance_id": self.server_instance_id, "receipts": list(self.receipt_history), "server_ts": utc_now()})
         elif message_type == "get_diagnostics":
             await self.send(client, {"type": "diagnostics", "server_ts": utc_now(), "metrics": self.diagnostics.snapshot(), "cache": self.cache.snapshot()})
         elif message_type == "get_latest":
@@ -481,6 +544,131 @@ class WebSocketTransportServer:
         self.pending_render_acks.pop(render_event_id, None)
         self.diagnostics.render_dwell_acks_forwarded += 1
 
+    @staticmethod
+    def _phase2_canonical_json(value: Any) -> str:
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+    @staticmethod
+    def _phase2_lane(channel: str, alert_class: str = "") -> str:
+        if channel == "market_leaders":
+            return "MARKET_LEADERS"
+        if channel in {"raw_ignition", "ignition_continuation"} or alert_class == "IGNITION":
+            return "RAW"
+        if channel == "momentum_watchlist" or alert_class == "RUNNER":
+            return "MI"
+        if channel == "high_of_day" or alert_class == "HIGH_OF_DAY":
+            return "HOD"
+        return "SYSTEM"
+
+    def _expire_phase2_state(self) -> None:
+        now = asyncio.get_running_loop().time()
+        self.renderer_presence = {key: value for key, value in self.renderer_presence.items() if now - value.observed_at <= RENDER_ACK_TTL_SECONDS and value.client in self.clients}
+        self.highlight_commits = {key: value for key, value in self.highlight_commits.items() if now - value.observed_at <= RENDER_ACK_TTL_SECONDS}
+
+    def _make_phase2_receipt(self, receipt_type: str, message: Dict[str, Any], *, result: str = "SUCCESS", reason_code: str = "ACCEPTED") -> Dict[str, Any]:
+        timestamps = message.get("timestamps") if isinstance(message.get("timestamps"), dict) else {"accepted_at": utc_now()}
+        source_id = message.get("source_event_id") or None
+        unified_id = message.get("unified_event_id") or source_id
+        material = {"receipt_type": receipt_type, "session_date": str(message.get("session_date") or utc_now()[:10]), "writer": PHASE2_TRANSPORT_VERSION, "source_event_id": source_id, "unified_event_id": unified_id, "surface": message.get("surface"), "browser_instance_id": message.get("browser_instance_id"), "payload_hash": message.get("payload_hash"), "timestamps": timestamps}
+        return {"schema_version": PHASE2_RECEIPT_SCHEMA_VERSION, "receipt_type": receipt_type, "receipt_id": "lifecycle_receipt_v2_" + hashlib.sha256(self._phase2_canonical_json(material).encode("utf-8")).hexdigest(), "session_date": material["session_date"], "writer": PHASE2_TRANSPORT_VERSION, "writer_version": PHASE2_TRANSPORT_VERSION, "process_id": os.getpid(), "source_file_sha256": self.source_file_sha256, "source_event_id": source_id, "unified_event_id": unified_id, "lane": self._phase2_lane(str(message.get("channel") or ""), str(message.get("alert_class") or "")), "symbol": message.get("symbol"), "tier2_cycle": message.get("tier2_cycle"), "jd_cycle": message.get("jd_cycle"), "payload_hash": message.get("payload_hash") or None, "transport_sequence": message.get("transport_sequence"), "page": message.get("page") or None, "surface": message.get("surface") or None, "browser_instance_id": message.get("browser_instance_id") or None, "source_offset": None, "prior_source_offset": None, "timestamps": timestamps, "result": result, "reason_code": reason_code, "server_instance_id": self.server_instance_id, "renderer_version": message.get("renderer_version"), "controller_version": message.get("controller_version")}
+
+    async def _record_phase2_receipt(self, receipt: Dict[str, Any]) -> None:
+        self.receipt_history.append(receipt)
+        print("PHASE2_RECEIPT " + self._phase2_canonical_json(receipt), flush=True)
+        targets = [client for client in self.clients if "phase2_receipts" in client.subscribed_channels]
+        for target in targets:
+            await self.send(target, {"type": "phase2_receipt", "server_ts": utc_now(), "receipt": receipt})
+
+    async def renderer_presence_message(self, client: ClientConnection, message: Dict[str, Any]) -> None:
+        self._expire_phase2_state()
+        page = str(message.get("page") or "")
+        surface = str(message.get("surface") or "")
+        browser_instance_id = str(message.get("browser_instance_id") or "")
+        renderer_version = str(message.get("renderer_version") or "")
+        if not all((page, surface, browser_instance_id, renderer_version)):
+            await self.send_error(client, "MALFORMED_RENDERER_PRESENCE", "Renderer presence requires page, surface, browser_instance_id, and renderer_version.")
+            return
+        key = (page, surface, browser_instance_id)
+        prior = self.renderer_presence.get(key)
+        reason = "RENDERER_PRESENCE_ACCEPTED"
+        if prior is not None and prior.client is not client:
+            reason = "DUPLICATE_BROWSER_INSTANCE_REPLACED"
+        self.renderer_presence[key] = RendererPresence(page, surface, browser_instance_id, renderer_version, client, asyncio.get_running_loop().time())
+        receipt = self._make_phase2_receipt("RENDERER_PRESENCE", message, reason_code=reason)
+        await self._record_phase2_receipt(receipt)
+        await self.send(client, {"type": "renderer_presence_ack", "page": page, "surface": surface, "browser_instance_id": browser_instance_id, "server_instance_id": self.server_instance_id, "server_ts": utc_now()})
+
+    async def presentation_receipt(self, client: ClientConnection, message: Dict[str, Any]) -> None:
+        self._expire_phase2_state()
+        receipt_type = str(message.get("receipt_type") or "")
+        allowed = {"MARKET_LEADERS_BROWSER_ROW_RENDERED", "RAW_BROWSER_ROW_RENDERED", "MI_BROWSER_ROW_RENDERED", "HOD_BROWSER_ROW_RENDERED", "IGNITION_HIGHLIGHT_COMMITTED", "RUNNER_HIGHLIGHT_COMMITTED", "HOD_HIGHLIGHT_COMMITTED", "MI_BROWSER_ROW_REMOVED", "HOD_BROWSER_ROW_REMOVED", "RAW_BROWSER_ROW_REMOVED"}
+        page = str(message.get("page") or "")
+        surface = str(message.get("surface") or "")
+        browser_instance_id = str(message.get("browser_instance_id") or "")
+        required = (receipt_type in allowed and page and surface and browser_instance_id and message.get("source_event_id") and message.get("unified_event_id") and message.get("payload_hash") and isinstance(message.get("timestamps"), dict))
+        presence = self.renderer_presence.get((page, surface, browser_instance_id))
+        if not required or presence is None or presence.client is not client:
+            receipt = self._make_phase2_receipt(receipt_type or "PRESENTATION_RECEIPT_REJECTED", message, result="FAILED", reason_code="WRONG_OR_EXPIRED_PAGE_SURFACE_INSTANCE_ID_OR_HASH")
+            await self._record_phase2_receipt(receipt)
+            await self.send_error(client, "PRESENTATION_RECEIPT_REJECTED", "No matching live renderer presence or required exact identity/hash is missing.", channel=str(message.get("channel") or "") or None)
+            return
+        if receipt_type.endswith("HIGHLIGHT_COMMITTED"):
+            alert_class = {"IGNITION_HIGHLIGHT_COMMITTED": "IGNITION", "RUNNER_HIGHLIGHT_COMMITTED": "RUNNER", "HOD_HIGHLIGHT_COMMITTED": "HIGH_OF_DAY"}[receipt_type]
+            committed_at = str(message["timestamps"].get("highlight_committed_at") or "")
+            if phase2_timestamp(committed_at) is None:
+                receipt = self._make_phase2_receipt(receipt_type, message, result="FAILED", reason_code="INVALID_HIGHLIGHT_COMMIT_TIMESTAMP")
+                await self._record_phase2_receipt(receipt)
+                await self.send_error(client, "PRESENTATION_RECEIPT_REJECTED", "Highlight commit timestamp must be an offset-aware ISO-8601 value.", channel=str(message.get("channel") or "") or None)
+                return
+            key = (page, browser_instance_id, str(message.get("unified_event_id")), str(message.get("payload_hash")), alert_class)
+            self.highlight_commits[key] = HighlightCommit(page, surface, browser_instance_id, str(message.get("source_event_id")), str(message.get("unified_event_id")), str(message.get("payload_hash")), alert_class, committed_at, asyncio.get_running_loop().time())
+        receipt = self._make_phase2_receipt(receipt_type, message, reason_code="EXACT_PAGE_INSTANCE_DOM_COMMIT_ACCEPTED")
+        await self._record_phase2_receipt(receipt)
+        await self.send(client, {"type": "presentation_receipt_ack", "receipt_id": receipt["receipt_id"], "server_instance_id": self.server_instance_id, "server_ts": utc_now()})
+
+    async def audio_controller_receipt(self, client: ClientConnection, message: Dict[str, Any]) -> None:
+        self._expire_phase2_state()
+        receipt_type = str(message.get("receipt_type") or "")
+        alert_class = str(message.get("alert_class") or "")
+        page = str(message.get("page") or "")
+        browser_instance_id = str(message.get("browser_instance_id") or "")
+        unified_id = str(message.get("unified_event_id") or "")
+        payload_hash = str(message.get("payload_hash") or "")
+        valid_types = {"IGNITION_AUDIO_STARTED", "RUNNER_AUDIO_STARTED", "HOD_AUDIO_STARTED", "IGNITION_AUDIO_SOFTWARE_OUTCOME", "RUNNER_AUDIO_SOFTWARE_OUTCOME", "HOD_AUDIO_SOFTWARE_OUTCOME"}
+        result = str(message.get("result") or "SUCCESS")
+        reason = str(message.get("reason_code") or "SOFTWARE_OUTCOME")
+        controller_surface = {"FOUNDING_MEMBERS_COMMAND_CENTER": "FOUNDERS_AUDIBLE_CONTROLLER", "INNOVATION_LAB": "INNOVATION_AUDIBLE_CONTROLLER"}.get(page)
+        controller_presence = self.renderer_presence.get((page, controller_surface, browser_instance_id)) if controller_surface else None
+        if receipt_type.endswith("AUDIO_STARTED"):
+            highlight = self.highlight_commits.get((page, browser_instance_id, unified_id, payload_hash, alert_class))
+            start_ts = str((message.get("timestamps") or {}).get("started_at") or "")
+            start_time = phase2_timestamp(start_ts)
+            highlight_time = phase2_timestamp(highlight.committed_at) if highlight is not None else None
+            if controller_presence is None or controller_presence.client is not client or highlight is None or start_time is None or highlight_time is None or start_time < highlight_time:
+                result = "SUPPRESSED"
+                reason = "AUDIO_SUPPRESSED_PRESENTATION_UNCONFIRMED"
+        if receipt_type not in valid_types or not all((page, browser_instance_id, unified_id, payload_hash, alert_class)):
+            result = "FAILED"
+            reason = "EVIDENCE_PARSE_OR_IDENTITY_FAILURE"
+        elif str(message.get("surface") or "") != controller_surface or controller_presence is None or controller_presence.client is not client:
+            result = "SUPPRESSED" if receipt_type.endswith("AUDIO_STARTED") else "FAILED"
+            reason = "AUDIO_SUPPRESSED_PRESENTATION_UNCONFIRMED" if receipt_type.endswith("AUDIO_STARTED") else "WRONG_OR_EXPIRED_CONTROLLER_PAGE_SURFACE_INSTANCE"
+        receipt = self._make_phase2_receipt(receipt_type or "AUDIO_RECEIPT_REJECTED", message, result=result, reason_code=reason)
+        await self._record_phase2_receipt(receipt)
+        await self.send(client, {"type": "audio_controller_receipt_ack", "receipt_id": receipt["receipt_id"], "result": result, "reason_code": reason, "server_instance_id": self.server_instance_id, "server_ts": utc_now()})
+
+    async def batch_render_receipts(self, client: ClientConnection, message: Dict[str, Any]) -> None:
+        receipts = message.get("receipts")
+        if not isinstance(receipts, list) or len(receipts) > 100:
+            await self.send_error(client, "MALFORMED_BATCH", "Batch render receipts requires a list of at most 100 receipts.")
+            return
+        for item in receipts:
+            if not isinstance(item, dict):
+                await self.send_error(client, "MALFORMED_BATCH_ITEM", "Every batch item must be an object.")
+                continue
+            merged = {**item, "type": "presentation_receipt"}
+            await self.presentation_receipt(client, merged)
+
     async def send_latest(self, client: ClientConnection, channel: Any) -> None:
         if channel is None:
             return
@@ -509,6 +697,7 @@ class WebSocketTransportServer:
             "server_ts": utc_now(),
             "received_ts": payload.received_ts,
             "delivery_mode": delivery_mode,
+            "payload_hash": hashlib.sha256(self._phase2_canonical_json(payload.payload).encode("utf-8")).hexdigest(),
             "payload": payload.payload,
         }
 
@@ -557,6 +746,7 @@ async def run_server(host: str, port: int) -> None:
         pass
 
     async with websockets.serve(transport.handler, host, port):
+        await transport._record_phase2_receipt(transport._make_phase2_receipt("RAILWAY_WRITER_STARTED", {"session_date": ems_session_date(), "timestamps": {"started_at": utc_now()}}, reason_code="PROCESS_START_OR_RESTART"))
         print(f"[{utc_now()}] WebSocket transport server listening on ws://{host}:{port}")
         print(f"[{utc_now()}] Channels: {', '.join(CHANNELS)}")
         await stop_event.wait()
