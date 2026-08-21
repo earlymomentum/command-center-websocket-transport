@@ -1,3 +1,4 @@
+import asyncio
 import json
 import sys
 import types
@@ -18,7 +19,9 @@ except ModuleNotFoundError:
     sys.modules["websockets.exceptions"] = exceptions_stub
 
 from websocket_transport_server import (
+    LatestPayload,
     PHASE2_RECEIPT_SCHEMA_VERSION,
+    RELEASE_LEASE_TTL_SECONDS,
     WebSocketTransportServer,
     allowed_channels_from_env,
 )
@@ -38,12 +41,134 @@ class ChannelConfigurationTests(unittest.TestCase):
             "market_leaders,raw_ignition,attention_events,attention_audio_events"
         )
         self.assertIn("phase2_receipts", configured)
+        self.assertIn("attention_state_sync", configured)
         self.assertIn("market_leaders", configured)
+
+
+class AttentionRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.transport = WebSocketTransportServer()
+        self.client = type("Client", (), {})()
+        self.client.websocket = FakeWebSocket()
+        self.client.client_id = "recovery-client"
+        self.client.subscribed_channels = {"attention_state_sync"}
+
+    def add(self, channel, sequence, payload):
+        item = LatestPayload(
+            channel=channel,
+            sequence=sequence,
+            session_date="2099-01-05",
+            payload_version="test",
+            payload=payload,
+            received_ts="2099-01-05T09:00:00Z",
+        )
+        self.transport.cache.set(item)
+        self.transport.sequences._sequences[channel] = sequence
+        if channel == "attention_events":
+            self.transport.replay.append(item)
+
+    async def recover(self):
+        await self.transport.attention_recovery_request(
+            self.client,
+            {
+                "request_id": "request-1",
+                "session_date": "2099-01-05",
+                "page": "INNOVATION_LAB",
+                "surface": "RAW",
+                "browser_instance_id": "browser-1",
+                "last_event_sequence": 9,
+            },
+        )
+        return self.client.websocket.messages[-1]
+
+    async def test_snapshot_plus_contiguous_suffix(self):
+        self.add(
+            "attention_state_sync",
+            1,
+            {
+                "session_date": "2099-01-05",
+                "snapshot_watermark": 10,
+                "snapshot_v2": {"lifecycles": {}, "hod_milestones": {}, "raw_local_highlights": {}},
+            },
+        )
+        self.add("attention_events", 11, {"message_kind": "STATE_DELTA"})
+        self.add("attention_events", 12, {"message_kind": "STATE_DELTA"})
+        message = await self.recover()
+        self.assertEqual("attention_recovery_bundle", message["type"])
+        self.assertEqual([11, 12], [item["sequence"] for item in message["events"]])
+        self.assertEqual(12, message["high_watermark"])
+
+    async def test_gap_fails_closed(self):
+        self.add(
+            "attention_state_sync",
+            1,
+            {
+                "session_date": "2099-01-05",
+                "snapshot_watermark": 10,
+                "snapshot_v2": {"lifecycles": {}, "hod_milestones": {}, "raw_local_highlights": {}},
+            },
+        )
+        self.add("attention_events", 12, {"message_kind": "STATE_DELTA"})
+        message = await self.recover()
+        self.assertEqual("attention_recovery_unavailable", message["type"])
+        self.assertEqual("RECOVERY_GAP", message["reason_code"])
+
+    async def test_recovery_transmission_cannot_block_live_event_delivery(self):
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        class SlowRecoveryWebSocket(FakeWebSocket):
+            async def send(self, payload):
+                entered.set()
+                await release.wait()
+                await super().send(payload)
+
+        self.client.websocket = SlowRecoveryWebSocket()
+        self.add(
+            "attention_state_sync",
+            1,
+            {
+                "session_date": "2099-01-05",
+                "snapshot_watermark": 0,
+                "snapshot_v2": {
+                    "lifecycles": {f"S{index}|1": {"payload": "x" * 2048} for index in range(256)},
+                    "hod_milestones": {},
+                    "raw_local_highlights": {},
+                },
+            },
+        )
+        recovery_task = asyncio.create_task(self.recover())
+        await asyncio.wait_for(entered.wait(), timeout=1.0)
+
+        publisher = type("Client", (), {})()
+        publisher.websocket = FakeWebSocket()
+        publisher.client_id = "publisher"
+        publisher.subscribed_channels = set()
+        renderer = type("Client", (), {})()
+        renderer.websocket = FakeWebSocket()
+        renderer.client_id = "live-renderer"
+        renderer.subscribed_channels = {"attention_events"}
+        self.transport.clients.update({self.client, publisher, renderer})
+        await asyncio.wait_for(
+            self.transport.publish(
+                publisher,
+                {
+                    "channel": "attention_events",
+                    "session_date": "2099-01-05",
+                    "payload_version": "bounded-live-test",
+                    "payload": {"message_kind": "STATE_DELTA"},
+                },
+            ),
+            timeout=0.1,
+        )
+        self.assertEqual("feed_update", renderer.websocket.messages[-1]["type"])
+        release.set()
+        await asyncio.wait_for(recovery_task, timeout=1.0)
 
 
 class RenderAckTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.transport = WebSocketTransportServer()
+        self.transport = WebSocketTransportServer(lease_authority_key="test-lease-authority-key")
         self.publisher = type("Client", (), {})()
         self.publisher.websocket = FakeWebSocket()
         self.publisher.client_id = "publisher"
@@ -147,6 +272,335 @@ class RenderAckTests(unittest.IsolatedAsyncioTestCase):
             "RENDER_ACK_NOT_PENDING",
         )
         self.assertIn("render-2", self.transport.pending_render_acks)
+
+
+class ReleaseBrowserLeaseTests(unittest.IsolatedAsyncioTestCase):
+    SESSION = "2099-01-05"
+    PAGE = "INNOVATION_LAB"
+    RELEASE_SURFACE = "INNOVATION_LOCAL_AUDIO_RELEASE"
+    RENDER_SURFACE = "INNOVATION_LAB_MOMENTUM_INTELLIGENCE"
+    VERIFIER = "a" * 64
+
+    async def asyncSetUp(self):
+        self.transport = WebSocketTransportServer(lease_authority_key="test-lease-authority-key")
+        self.publisher = type("Client", (), {})()
+        self.publisher.websocket = FakeWebSocket()
+        self.publisher.client_id = "lease-authority"
+        self.publisher.subscribed_channels = set()
+        self.browser = type("Client", (), {})()
+        self.browser.websocket = FakeWebSocket()
+        self.browser.client_id = "local-operator"
+        self.browser.subscribed_channels = {"attention_events"}
+        self.transport.clients.update({self.publisher, self.browser})
+
+    async def challenge(self, challenge_id="challenge-1", verifier=None):
+        await self.transport.release_lease_challenge_create(
+            self.publisher,
+            {
+                "challenge_id": challenge_id,
+                "publish_key": "test-lease-authority-key",
+                "challenge_salt": "salt-1",
+                "challenge_verifier_sha256": verifier or self.VERIFIER,
+                "session_date_mt": self.SESSION,
+                "release_page": self.PAGE,
+                "release_surface": self.RELEASE_SURFACE,
+                "role": "LOCAL_OPERATOR",
+            },
+        )
+
+    async def acquire(self, browser=None, challenge_id="challenge-1", response=None, browser_id="browser-operator-1"):
+        target = browser or self.browser
+        await self.transport.release_lease_acquire(
+            target,
+            {
+                "challenge_id": challenge_id,
+                "challenge_response_sha256": response or self.VERIFIER,
+                "session_date_mt": self.SESSION,
+                "release_page": self.PAGE,
+                "release_surface": self.RELEASE_SURFACE,
+                "role": "LOCAL_OPERATOR",
+                "release_browser_instance_id": browser_id,
+                "renderer_version": "audible_controller_phase2_v2_lease_v1_1_b",
+            },
+        )
+        return target.websocket.messages[-1]
+
+    async def active_lease(self):
+        await self.challenge()
+        grant = await self.acquire()
+        scope = (self.SESSION, self.PAGE, self.RELEASE_SURFACE)
+        return self.transport.release_browser_leases[scope], grant
+
+    @staticmethod
+    def lease_message(lease, grant):
+        return {
+            "session_date_mt": lease.session_date_mt,
+            "release_page": lease.release_page,
+            "release_surface": lease.release_surface,
+            "release_lease_id": lease.release_lease_id,
+            "release_lease_generation": lease.release_lease_generation,
+            "release_browser_instance_id": lease.release_browser_instance_id,
+            "lease_token": grant["lease_token"],
+        }
+
+    async def test_explicit_challenge_acquires_single_private_lease(self):
+        lease, grant = await self.active_lease()
+        self.assertEqual("release_lease_grant", grant["type"])
+        self.assertTrue(lease.active)
+        self.assertEqual("LOCAL_OPERATOR", lease.role)
+        challenge_broadcast = next(message for message in self.browser.websocket.messages if message["type"] == "release_lease_challenge")
+        self.assertNotIn("challenge_verifier_sha256", challenge_broadcast)
+        self.assertNotIn("lease_token", self.publisher.websocket.messages[-1])
+
+    async def test_wrong_response_does_not_consume_challenge(self):
+        await self.challenge()
+        rejected = await self.acquire(response="b" * 64)
+        self.assertEqual("LEASE_CHALLENGE_RESPONSE_REJECTED", rejected["code"])
+        self.assertFalse(self.transport.release_lease_challenges["challenge-1"].consumed)
+        grant = await self.acquire()
+        self.assertEqual("release_lease_grant", grant["type"])
+
+    async def test_unauthenticated_authority_cannot_create_challenge(self):
+        await self.transport.release_lease_challenge_create(
+            self.publisher,
+            {
+                "challenge_id": "unauthorized",
+                "challenge_salt": "salt",
+                "challenge_verifier_sha256": self.VERIFIER,
+                "session_date_mt": self.SESSION,
+                "release_page": self.PAGE,
+                "release_surface": self.RELEASE_SURFACE,
+                "role": "LOCAL_OPERATOR",
+            },
+        )
+        self.assertEqual("UNAUTHORIZED_LEASE_AUTHORITY", self.publisher.websocket.messages[-1]["code"])
+        self.assertNotIn("unauthorized", self.transport.release_lease_challenges)
+
+    async def test_expired_and_replayed_challenge_fail_closed(self):
+        await self.challenge("expired")
+        self.transport.release_lease_challenges["expired"].expires_at -= 61
+        expired = await self.acquire(challenge_id="expired")
+        self.assertEqual("LEASE_CHALLENGE_NOT_ACTIVE", expired["code"])
+
+        await self.challenge("single-use")
+        first = await self.acquire(challenge_id="single-use")
+        self.assertEqual("release_lease_grant", first["type"])
+        replay = await self.acquire(challenge_id="single-use")
+        self.assertEqual("LEASE_CHALLENGE_NOT_ACTIVE", replay["code"])
+
+    async def test_public_mobile_and_standby_roles_cannot_acquire(self):
+        for index, role in enumerate(("PUBLIC", "MOBILE", "STANDBY"), start=1):
+            challenge_id = f"role-{index}"
+            await self.challenge(challenge_id)
+            await self.transport.release_lease_acquire(
+                self.browser,
+                {
+                    "challenge_id": challenge_id,
+                    "challenge_response_sha256": self.VERIFIER,
+                    "session_date_mt": self.SESSION,
+                    "release_page": self.PAGE,
+                    "release_surface": self.RELEASE_SURFACE,
+                    "role": role,
+                    "release_browser_instance_id": f"browser-{role.lower()}",
+                },
+            )
+            self.assertEqual("LEASE_CHALLENGE_RESPONSE_REJECTED", self.browser.websocket.messages[-1]["code"])
+            self.assertFalse(self.transport.release_lease_challenges[challenge_id].consumed)
+
+    async def test_second_tab_cannot_steal_active_lease(self):
+        await self.active_lease()
+        second = type("Client", (), {})()
+        second.websocket = FakeWebSocket()
+        second.client_id = "duplicate-tab"
+        second.subscribed_channels = {"attention_events"}
+        self.transport.clients.add(second)
+        await self.challenge("challenge-2", "b" * 64)
+        result = await self.acquire(second, "challenge-2", "b" * 64, "browser-operator-2")
+        self.assertEqual("RELEASE_LEASE_ALREADY_HELD", result["code"])
+        scope = (self.SESSION, self.PAGE, self.RELEASE_SURFACE)
+        self.assertIs(self.browser, self.transport.release_browser_leases[scope].browser_client)
+
+    async def test_heartbeat_renews_without_phase2_receipt(self):
+        lease, grant = await self.active_lease()
+        before = lease.expires_at
+        receipt_count = len(self.transport.receipt_history)
+        lease.expires_at -= 20
+        await self.transport.release_lease_heartbeat(self.browser, self.lease_message(lease, grant))
+        self.assertEqual("release_lease_heartbeat_ack", self.browser.websocket.messages[-1]["type"])
+        self.assertGreater(lease.expires_at, before - 1)
+        self.assertEqual(receipt_count, len(self.transport.receipt_history))
+
+    async def test_socket_close_revokes_then_exact_browser_rebinds_with_incremented_generation(self):
+        lease, grant = await self.active_lease()
+        await self.transport._revoke_release_leases_for_client(self.browser, "SOCKET_CLOSED")
+        self.transport.clients.discard(self.browser)
+        self.assertFalse(lease.active)
+        replacement = type("Client", (), {})()
+        replacement.websocket = FakeWebSocket()
+        replacement.client_id = "operator-refresh"
+        replacement.subscribed_channels = {"attention_events"}
+        self.transport.clients.add(replacement)
+        message = self.lease_message(lease, grant)
+        await self.transport.release_lease_rebind(replacement, message)
+        self.assertEqual("release_lease_rebind_ack", replacement.websocket.messages[-1]["type"])
+        self.assertTrue(lease.active)
+        self.assertEqual(2, lease.release_lease_generation)
+        self.assertIs(replacement, lease.browser_client)
+
+    async def test_wrong_browser_cannot_rebind(self):
+        lease, grant = await self.active_lease()
+        await self.transport._revoke_release_leases_for_client(self.browser, "SOCKET_CLOSED")
+        self.transport.clients.discard(self.browser)
+        replacement = type("Client", (), {})()
+        replacement.websocket = FakeWebSocket()
+        replacement.client_id = "wrong-browser"
+        replacement.subscribed_channels = {"attention_events"}
+        self.transport.clients.add(replacement)
+        message = self.lease_message(lease, grant)
+        message["release_browser_instance_id"] = "browser-attacker"
+        await self.transport.release_lease_rebind(replacement, message)
+        self.assertEqual("RELEASE_LEASE_REBIND_REJECTED", replacement.websocket.messages[-1]["code"])
+        self.assertFalse(lease.active)
+
+    async def test_expiry_and_explicit_release_fail_closed(self):
+        lease, grant = await self.active_lease()
+        lease.expires_at -= RELEASE_LEASE_TTL_SECONDS + 1
+        await self.transport.release_lease_heartbeat(self.browser, self.lease_message(lease, grant))
+        self.assertEqual("RELEASE_LEASE_HEARTBEAT_REJECTED", self.browser.websocket.messages[-1]["code"])
+        self.assertFalse(lease.active)
+
+        await self.challenge("challenge-release", "c" * 64)
+        new_grant = await self.acquire(challenge_id="challenge-release", response="c" * 64)
+        new_lease = self.transport.release_browser_leases[(self.SESSION, self.PAGE, self.RELEASE_SURFACE)]
+        await self.transport.release_lease_release(self.browser, self.lease_message(new_lease, new_grant))
+        self.assertEqual("release_lease_release_ack", self.browser.websocket.messages[-1]["type"])
+        self.assertFalse(new_lease.active)
+
+    async def test_session_rollover_revokes_prior_session(self):
+        lease, _grant = await self.active_lease()
+        await self.transport.release_lease_challenge_create(
+            self.publisher,
+            {
+                "publish_key": "test-lease-authority-key",
+                "challenge_id": "next-session",
+                "challenge_salt": "salt-next",
+                "challenge_verifier_sha256": "f" * 64,
+                "session_date_mt": "2099-01-06",
+                "release_page": self.PAGE,
+                "release_surface": self.RELEASE_SURFACE,
+                "role": "LOCAL_OPERATOR",
+            },
+        )
+        self.assertFalse(lease.active)
+        self.assertEqual("SESSION_ROLLOVER", lease.revoked_reason)
+
+    async def publish_lease_required(self, render_event_id="render-lease-1"):
+        await self.transport.publish(
+            self.publisher,
+            {
+                "channel": "attention_events",
+                "session_date": self.SESSION,
+                "payload_version": "ems_attention_visual_v1_local_audio",
+                "payload": {},
+                "require_render_ack": True,
+                "release_lease_required": True,
+                "render_event_id": render_event_id,
+                "source_event_id": "source-lease-1",
+                "unified_event_id": "unified-lease-1",
+                "render_ack_surface": self.RENDER_SURFACE,
+                "session_date_mt": self.SESSION,
+                "release_page": self.PAGE,
+                "release_surface": self.RELEASE_SURFACE,
+                "canonical_payload_hash": "d" * 64,
+                "renderer_version": "mi_renderer_phase2_v2_lease_v1_1_b",
+                "presentation_attempt": 1,
+            },
+        )
+
+    def valid_render_ack(self, lease, grant, render_event_id="render-lease-1"):
+        return {
+            "channel": "attention_events",
+            "render_event_id": render_event_id,
+            "source_event_id": "source-lease-1",
+            "unified_event_id": "unified-lease-1",
+            "surface": self.RENDER_SURFACE,
+            "session_date": self.SESSION,
+            "session_date_mt": self.SESSION,
+            "release_page": self.PAGE,
+            "release_surface": self.RELEASE_SURFACE,
+            "canonical_payload_hash": "d" * 64,
+            "renderer_version": "mi_renderer_phase2_v2_lease_v1_1_b",
+            "presentation_attempt": 1,
+            "dom_committed_ts": "2099-01-05T16:00:00Z",
+            "browser_received_ts": "2099-01-05T15:59:59.950Z",
+            "row_state": {"state": "QUALIFIED_ACTIVE", "row_present": True},
+            **self.lease_message(lease, grant),
+        }
+
+    async def test_invalid_ack_does_not_consume_pending_then_exact_ack_forwards_without_token(self):
+        lease, grant = await self.active_lease()
+        await self.publish_lease_required()
+        invalid = self.valid_render_ack(lease, grant)
+        invalid["canonical_payload_hash"] = "e" * 64
+        await self.transport.render_ack(self.browser, invalid)
+        self.assertEqual("RENDER_ACK_LEASE_REJECTED", self.browser.websocket.messages[-1]["code"])
+        self.assertFalse(self.transport.pending_render_acks["render-lease-1"].dom_committed)
+
+        await self.transport.render_ack(self.browser, self.valid_render_ack(lease, grant))
+        forwarded = self.publisher.websocket.messages[-1]
+        self.assertEqual("render_ack", forwarded["type"])
+        self.assertTrue(forwarded["release_lease_validated"])
+        self.assertEqual(self.SESSION, forwarded["session_date_mt"])
+        self.assertEqual("d" * 64, forwarded["canonical_payload_hash"])
+        self.assertNotIn("lease_token", forwarded)
+        self.assertTrue(self.transport.pending_render_acks["render-lease-1"].dom_committed)
+
+    async def test_public_unleased_ack_cannot_release_and_pending_survives(self):
+        await self.publish_lease_required("render-public")
+        message = {
+            "channel": "attention_events",
+            "render_event_id": "render-public",
+            "source_event_id": "source-lease-1",
+            "surface": self.RENDER_SURFACE,
+            "session_date": self.SESSION,
+        }
+        await self.transport.render_ack(self.browser, message)
+        self.assertEqual("RENDER_ACK_LEASE_REJECTED", self.browser.websocket.messages[-1]["code"])
+        self.assertFalse(self.transport.pending_render_acks["render-public"].dom_committed)
+
+    async def test_wrong_generation_page_surface_and_renderer_are_rejected_without_consuming_pending(self):
+        lease, grant = await self.active_lease()
+        for index, mutation in enumerate((
+            {"release_lease_generation": 99},
+            {"release_page": "FOUNDING_MEMBERS_COMMAND_CENTER"},
+            {"release_surface": "OTHER_RELEASE_SURFACE"},
+            {"renderer_version": "wrong-renderer"},
+        ), start=1):
+            render_id = f"render-negative-{index}"
+            await self.publish_lease_required(render_id)
+            message = self.valid_render_ack(lease, grant, render_id)
+            message.update(mutation)
+            await self.transport.render_ack(self.browser, message)
+            self.assertEqual("RENDER_ACK_LEASE_REJECTED", self.browser.websocket.messages[-1]["code"])
+            self.assertFalse(self.transport.pending_render_acks[render_id].dom_committed)
+
+    async def test_malformed_generation_fails_closed_without_handler_exception(self):
+        lease, grant = await self.active_lease()
+        await self.publish_lease_required("render-malformed-generation")
+        message = self.valid_render_ack(lease, grant, "render-malformed-generation")
+        message["release_lease_generation"] = "not-an-integer"
+        await self.transport.render_ack(self.browser, message)
+        self.assertEqual("RENDER_ACK_LEASE_REJECTED", self.browser.websocket.messages[-1]["code"])
+        self.assertFalse(self.transport.pending_render_acks["render-malformed-generation"].dom_committed)
+
+    async def test_ack_after_650_ms_deadline_cannot_authorize_release(self):
+        lease, grant = await self.active_lease()
+        await self.publish_lease_required("render-late")
+        pending = self.transport.pending_render_acks["render-late"]
+        pending.created_at -= 0.651
+        await self.transport.render_ack(self.browser, self.valid_render_ack(lease, grant, "render-late"))
+        self.assertEqual("RENDER_ACK_LEASE_DEADLINE", self.browser.websocket.messages[-1]["code"])
+        self.assertFalse(pending.dom_committed)
 
 
 class Phase2ReceiptTests(unittest.IsolatedAsyncioTestCase):

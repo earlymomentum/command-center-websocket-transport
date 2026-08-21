@@ -10,8 +10,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
+import hmac
 import json
 import os
+import secrets
 import signal
 import uuid
 from collections import deque
@@ -28,11 +30,15 @@ from websockets.exceptions import ConnectionClosed
 PROTOCOL_VERSION = "websocket_protocol_v1"
 TRANSPORT_VERSION = "transport_m2_railway_ready"
 PHASE2_RECEIPT_SCHEMA_VERSION = "ems_unified_lifecycle_receipt_v2"
-PHASE2_TRANSPORT_VERSION = "transport_phase2_v2"
+PHASE2_TRANSPORT_VERSION = "transport_phase2_v2_event_recovery_candidate_v1_3ai"
 DEFAULT_HOST = os.environ.get("HOST", "127.0.0.1")
 DEFAULT_PORT = int(os.environ.get("PORT", "8765"))
 HEARTBEAT_SECONDS = 15
 RENDER_ACK_TTL_SECONDS = 45.0
+RELEASE_RENDER_ACK_DEADLINE_SECONDS = 0.650
+RELEASE_CHALLENGE_TTL_SECONDS = 60.0
+RELEASE_LEASE_HEARTBEAT_SECONDS = 15.0
+RELEASE_LEASE_TTL_SECONDS = 75.0
 PUBLISH_KEY = os.environ.get("EMS_WS_PUBLISH_KEY", "").strip()
 ALLOWED_CHANNELS_ENV = os.environ.get("EMS_WS_ALLOWED_CHANNELS", "").strip()
 
@@ -48,6 +54,7 @@ CHANNELS: Dict[str, Dict[str, str]] = {
     "ems_attention_dev": {"authority": "EMS Attention synthetic development only"},
     "ems_attention_stage": {"authority": "EMS Attention real-source internal validation only"},
     "attention_events": {"authority": "EMS Attention production lifecycle authority"},
+    "attention_state_sync": {"authority": "EMS Attention bounded recovery-state authority"},
     "attention_audio_events": {"authority": "EMS Attention browser audio mirror authority"},
     "phase2_receipts": {"authority": "EMS Unified Lifecycle Phase 2 transport receipts"},
 }
@@ -62,6 +69,9 @@ def allowed_channels_from_env(value: str) -> Set[str]:
     # Phase 2 receipts are additive transport evidence, not a feed that may be
     # disabled by the legacy production allowlist.
     allowed_channels.add("phase2_receipts")
+    # Recovery state is an additive Phase 2 control plane.  It remains
+    # available when a legacy deployment allowlist predates this channel.
+    allowed_channels.add("attention_state_sync")
     return allowed_channels
 
 
@@ -127,6 +137,14 @@ class TransportDiagnostics:
     render_acks_rejected: int = 0
     render_dwell_acks_forwarded: int = 0
     render_dwell_acks_rejected: int = 0
+    release_challenges_created: int = 0
+    release_leases_acquired: int = 0
+    release_leases_rebound: int = 0
+    release_leases_released: int = 0
+    release_leases_expired: int = 0
+    release_lease_messages_rejected: int = 0
+    lease_render_acks_forwarded: int = 0
+    lease_render_acks_rejected: int = 0
     latest_sequence: Dict[str, int] = field(default_factory=dict)
     latest_payload_ts: Dict[str, str] = field(default_factory=dict)
 
@@ -148,6 +166,14 @@ class TransportDiagnostics:
             "render_acks_rejected": self.render_acks_rejected,
             "render_dwell_acks_forwarded": self.render_dwell_acks_forwarded,
             "render_dwell_acks_rejected": self.render_dwell_acks_rejected,
+            "release_challenges_created": self.release_challenges_created,
+            "release_leases_acquired": self.release_leases_acquired,
+            "release_leases_rebound": self.release_leases_rebound,
+            "release_leases_released": self.release_leases_released,
+            "release_leases_expired": self.release_leases_expired,
+            "release_lease_messages_rejected": self.release_lease_messages_rejected,
+            "lease_render_acks_forwarded": self.lease_render_acks_forwarded,
+            "lease_render_acks_rejected": self.lease_render_acks_rejected,
             "latest_sequence": dict(self.latest_sequence),
             "latest_payload_ts": dict(self.latest_payload_ts),
         }
@@ -208,6 +234,46 @@ class LatestPayloadCache:
         }
 
 
+class SequencedReplayBuffer:
+    """Bounded, exact-sequence recovery authority for small live envelopes."""
+
+    def __init__(self, max_items: int = 4096) -> None:
+        self._items: deque[LatestPayload] = deque(maxlen=max_items)
+
+    def append(self, payload: LatestPayload) -> None:
+        self._items.append(payload)
+
+    def range_after(
+        self,
+        channel: str,
+        watermark: int,
+        high_watermark: int,
+    ) -> tuple[list[LatestPayload], bool]:
+        if high_watermark <= watermark:
+            return [], True
+        selected = [
+            item
+            for item in self._items
+            if item.channel == channel and watermark < item.sequence <= high_watermark
+        ]
+        selected.sort(key=lambda item: item.sequence)
+        expected = list(range(watermark + 1, high_watermark + 1))
+        return selected, [item.sequence for item in selected] == expected
+
+    def snapshot(self) -> Dict[str, Any]:
+        by_channel: Dict[str, list[int]] = {}
+        for item in self._items:
+            by_channel.setdefault(item.channel, []).append(item.sequence)
+        return {
+            channel: {
+                "count": len(sequences),
+                "first_sequence": sequences[0],
+                "last_sequence": sequences[-1],
+            }
+            for channel, sequences in by_channel.items()
+        }
+
+
 @dataclass(eq=False)
 class ClientConnection:
     websocket: Any
@@ -224,6 +290,48 @@ class PendingRenderAck:
     surface: str
     created_at: float
     dom_committed: bool = False
+    release_lease_required: bool = False
+    session_date_mt: str = ""
+    release_page: str = ""
+    release_surface: str = ""
+    canonical_payload_hash: str = ""
+    unified_event_id: str = ""
+    renderer_version: str = ""
+    presentation_attempt: int = 1
+
+
+@dataclass
+class ReleaseLeaseChallenge:
+    challenge_id: str
+    challenge_salt: str
+    verifier_sha256: str
+    session_date_mt: str
+    release_page: str
+    release_surface: str
+    role: str
+    publisher: ClientConnection
+    created_at: float
+    expires_at: float
+    consumed: bool = False
+
+
+@dataclass
+class ReleaseBrowserLease:
+    release_lease_id: str
+    token_sha256: str
+    release_lease_generation: int
+    release_browser_instance_id: str
+    release_page: str
+    release_surface: str
+    session_date_mt: str
+    role: str
+    browser_client: ClientConnection
+    authority_publisher: ClientConnection
+    acquired_at: float
+    last_renewed_at: float
+    expires_at: float
+    active: bool = True
+    revoked_reason: str = ""
 
 
 @dataclass
@@ -250,10 +358,11 @@ class HighlightCommit:
 
 
 class WebSocketTransportServer:
-    def __init__(self) -> None:
+    def __init__(self, *, lease_authority_key: Optional[str] = None) -> None:
         self.registry = ChannelRegistry(CHANNELS)
         self.sequences = SequenceManager()
         self.cache = LatestPayloadCache()
+        self.replay = SequencedReplayBuffer()
         self.diagnostics = TransportDiagnostics()
         self.clients: Set[ClientConnection] = set()
         self.pending_render_acks: Dict[str, PendingRenderAck] = {}
@@ -262,6 +371,9 @@ class WebSocketTransportServer:
         self.renderer_presence: Dict[tuple[str, str, str], RendererPresence] = {}
         self.highlight_commits: Dict[tuple[str, str, str, str, str], HighlightCommit] = {}
         self.receipt_history: deque[Dict[str, Any]] = deque(maxlen=10000)
+        self.release_lease_challenges: Dict[str, ReleaseLeaseChallenge] = {}
+        self.release_browser_leases: Dict[tuple[str, str, str], ReleaseBrowserLease] = {}
+        self.lease_authority_key = PUBLISH_KEY if lease_authority_key is None else lease_authority_key
 
     async def handler(self, websocket: Any) -> None:
         client = ClientConnection(websocket=websocket, client_id=f"client-{id(websocket)}")
@@ -279,6 +391,7 @@ class WebSocketTransportServer:
             pass
         finally:
             heartbeat_task.cancel()
+            await self._revoke_release_leases_for_client(client, "SOCKET_CLOSED")
             self.clients.discard(client)
             self.pending_render_acks = {
                 event_id: pending
@@ -306,6 +419,16 @@ class WebSocketTransportServer:
             await self.render_ack(client, message)
         elif message_type == "render_dwell_ack":
             await self.render_dwell_ack(client, message)
+        elif message_type == "release_lease_challenge_create":
+            await self.release_lease_challenge_create(client, message)
+        elif message_type == "release_lease_acquire":
+            await self.release_lease_acquire(client, message)
+        elif message_type == "release_lease_heartbeat":
+            await self.release_lease_heartbeat(client, message)
+        elif message_type == "release_lease_rebind":
+            await self.release_lease_rebind(client, message)
+        elif message_type == "release_lease_release":
+            await self.release_lease_release(client, message)
         elif message_type == "renderer_presence":
             await self.renderer_presence_message(client, message)
         elif message_type == "presentation_receipt":
@@ -320,6 +443,8 @@ class WebSocketTransportServer:
             await self.send(client, {"type": "diagnostics", "server_ts": utc_now(), "metrics": self.diagnostics.snapshot(), "cache": self.cache.snapshot()})
         elif message_type == "get_latest":
             await self.send_latest(client, message.get("channel"))
+        elif message_type == "attention_recovery_request":
+            await self.attention_recovery_request(client, message)
         else:
             self.diagnostics.malformed_messages += 1
             await self.send_error(client, "UNKNOWN_MESSAGE_TYPE", f"Unsupported message type: {message_type}")
@@ -376,6 +501,9 @@ class WebSocketTransportServer:
 
         self.expire_render_acks()
         require_render_ack = message.get("require_render_ack") is True
+        ack_request = message.get("payload", {}).get("render_ack_request") if isinstance(message.get("payload"), dict) else None
+        if not isinstance(ack_request, dict):
+            ack_request = {}
         render_event_id = str(message.get("render_event_id") or "")
         source_event_id = str(message.get("source_event_id") or "")
         render_ack_surface = str(message.get("render_ack_surface") or "")
@@ -391,6 +519,28 @@ class WebSocketTransportServer:
             )
             return
 
+        release_lease_required = message.get("release_lease_required") is True
+        session_date_mt = str(message.get("session_date_mt") or message.get("session_date") or ack_request.get("session_date_mt") or "")
+        release_page = str(message.get("release_page") or ack_request.get("release_page") or "")
+        release_surface = str(message.get("release_surface") or ack_request.get("release_surface") or "")
+        canonical_payload_hash = str(message.get("canonical_payload_hash") or ack_request.get("canonical_payload_hash") or "")
+        unified_event_id = str(message.get("unified_event_id") or ack_request.get("unified_event_id") or source_event_id)
+        renderer_version = str(message.get("renderer_version") or ack_request.get("renderer_version") or "")
+        presentation_attempt_raw = message.get("presentation_attempt") or ack_request.get("presentation_attempt") or 1
+        presentation_attempt = self._safe_int(presentation_attempt_raw, default=0)
+        if release_lease_required and (
+            not all((session_date_mt, release_page, release_surface, canonical_payload_hash, unified_event_id, renderer_version))
+            or presentation_attempt < 1
+        ):
+            self.diagnostics.malformed_messages += 1
+            await self.send_error(
+                client,
+                "MALFORMED_RELEASE_LEASE_RENDER_REQUEST",
+                "Lease-required rendering requires session, release page/surface, canonical hash, unified event ID, and renderer version.",
+                channel=channel,
+            )
+            return
+
         sequence = self.sequences.next(channel)
         received_ts = utc_now()
         payload = LatestPayload(
@@ -402,6 +552,8 @@ class WebSocketTransportServer:
             received_ts=received_ts,
         )
         self.cache.set(payload)
+        if channel == "attention_events":
+            self.replay.append(payload)
         self.diagnostics.payload_updates += 1
         self.diagnostics.latest_sequence[channel] = sequence
         self.diagnostics.latest_payload_ts[channel] = payload.received_ts
@@ -415,6 +567,14 @@ class WebSocketTransportServer:
                 source_event_id=source_event_id,
                 surface=render_ack_surface,
                 created_at=asyncio.get_running_loop().time(),
+                release_lease_required=release_lease_required,
+                session_date_mt=session_date_mt,
+                release_page=release_page,
+                release_surface=release_surface,
+                canonical_payload_hash=canonical_payload_hash,
+                unified_event_id=unified_event_id,
+                renderer_version=renderer_version,
+                presentation_attempt=presentation_attempt,
             )
             self.diagnostics.render_ack_requests += 1
         await self.send(
@@ -427,12 +587,121 @@ class WebSocketTransportServer:
                 "payload_version": payload.payload_version,
                 "render_ack_required": require_render_ack,
                 "render_event_id": render_event_id or None,
+                "release_lease_required": release_lease_required,
             },
         )
         # The publisher waits for publish_ack before it starts waiting for the
         # browser render_ack. Enqueue publish_ack first so a very fast browser
         # cannot race the two acknowledgements and have its render_ack skipped.
         await self.broadcast(channel, envelope)
+
+    async def attention_recovery_request(
+        self,
+        client: ClientConnection,
+        message: Dict[str, Any],
+    ) -> None:
+        """Return one deterministic snapshot plus its contiguous live suffix.
+
+        A partial suffix is never returned as success.  Clients therefore
+        cannot silently converge to a state with an event-shaped hole.
+        """
+        request_id = str(message.get("request_id") or "")
+        session_date = str(message.get("session_date") or "")
+        page = str(message.get("page") or "")
+        surface = str(message.get("surface") or "")
+        browser_instance_id = str(message.get("browser_instance_id") or "")
+        last_event_sequence = self._safe_int(message.get("last_event_sequence"), default=-1)
+        if (
+            not all((request_id, session_date, page, surface, browser_instance_id))
+            or last_event_sequence < 0
+            or "attention_state_sync" not in client.subscribed_channels
+        ):
+            await self.send_error(
+                client,
+                "MALFORMED_ATTENTION_RECOVERY_REQUEST",
+                "Recovery requires exact request, session, page, surface, browser, cursor, and the recovery subscription.",
+                channel="attention_state_sync",
+            )
+            return
+
+        snapshot_payload = self.cache.get("attention_state_sync")
+        high_watermark = self.sequences.snapshot().get("attention_events", 0)
+        if snapshot_payload is None or not isinstance(snapshot_payload.payload, dict):
+            await self.send(
+                client,
+                {
+                    "type": "attention_recovery_unavailable",
+                    "request_id": request_id,
+                    "reason_code": "RECOVERY_SNAPSHOT_UNAVAILABLE",
+                    "high_watermark": high_watermark,
+                    "server_instance_id": self.server_instance_id,
+                    "server_ts": utc_now(),
+                },
+            )
+            return
+
+        recovery_payload = snapshot_payload.payload
+        snapshot_session = str(recovery_payload.get("session_date") or snapshot_payload.session_date)
+        snapshot_watermark = self._safe_int(recovery_payload.get("snapshot_watermark"), default=-1)
+        if snapshot_session != session_date or snapshot_watermark < 0 or snapshot_watermark > high_watermark:
+            await self.send(
+                client,
+                {
+                    "type": "attention_recovery_unavailable",
+                    "request_id": request_id,
+                    "reason_code": "RECOVERY_SNAPSHOT_IDENTITY_OR_WATERMARK_INVALID",
+                    "snapshot_session_date": snapshot_session,
+                    "snapshot_watermark": snapshot_watermark,
+                    "high_watermark": high_watermark,
+                    "server_instance_id": self.server_instance_id,
+                    "server_ts": utc_now(),
+                },
+            )
+            return
+
+        events, contiguous = self.replay.range_after(
+            "attention_events",
+            snapshot_watermark,
+            high_watermark,
+        )
+        if not contiguous:
+            await self.send(
+                client,
+                {
+                    "type": "attention_recovery_unavailable",
+                    "request_id": request_id,
+                    "reason_code": "RECOVERY_GAP",
+                    "snapshot_watermark": snapshot_watermark,
+                    "high_watermark": high_watermark,
+                    "available_replay": self.replay.snapshot().get("attention_events"),
+                    "server_instance_id": self.server_instance_id,
+                    "server_ts": utc_now(),
+                },
+            )
+            return
+
+        bundle = {
+            "type": "attention_recovery_bundle",
+            "request_id": request_id,
+            "session_date": session_date,
+            "page": page,
+            "surface": surface,
+            "browser_instance_id": browser_instance_id,
+            "server_instance_id": self.server_instance_id,
+            "snapshot_sequence": snapshot_payload.sequence,
+            "snapshot_watermark": snapshot_watermark,
+            "high_watermark": high_watermark,
+            "request_cursor": last_event_sequence,
+            "snapshot_payload_hash": hashlib.sha256(
+                self._phase2_canonical_json(recovery_payload).encode("utf-8")
+            ).hexdigest(),
+            "snapshot": recovery_payload,
+            "events": [self.feed_envelope(item, delivery_mode="SNAPSHOT_REPLAY") for item in events],
+            "server_ts": utc_now(),
+        }
+        # Recovery serialization is deliberately outside the transport event
+        # loop so a large recovery body cannot delay a small live publish.
+        await self.send_preencoded(client, await asyncio.to_thread(encode, bundle))
 
     def expire_render_acks(self) -> None:
         now = asyncio.get_running_loop().time()
@@ -442,6 +711,189 @@ class WebSocketTransportServer:
             if now - pending.created_at <= RENDER_ACK_TTL_SECONDS
             and pending.publisher in self.clients
         }
+
+    @staticmethod
+    def _sha256_text(value: str) -> str:
+        return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _lease_scope(session_date_mt: str, release_page: str, release_surface: str) -> tuple[str, str, str]:
+        return (session_date_mt, release_page, release_surface)
+
+    @staticmethod
+    def _valid_sha256(value: str) -> bool:
+        return len(value) == 64 and all(char in "0123456789abcdef" for char in value.lower())
+
+    @staticmethod
+    def _safe_int(value: Any, default: int = 0) -> int:
+        try:
+            return int(value)
+        except (TypeError, ValueError, OverflowError):
+            return default
+
+    def _expire_release_state(self) -> None:
+        now = asyncio.get_running_loop().time()
+        self.release_lease_challenges = {
+            challenge_id: challenge
+            for challenge_id, challenge in self.release_lease_challenges.items()
+            if not challenge.consumed and challenge.expires_at > now and challenge.publisher in self.clients
+        }
+        for lease in self.release_browser_leases.values():
+            if lease.active and lease.expires_at <= now:
+                lease.active = False
+                lease.revoked_reason = "LEASE_EXPIRED"
+                self.diagnostics.release_leases_expired += 1
+
+    async def _lease_error(self, client: ClientConnection, code: str, detail: str) -> None:
+        self.diagnostics.release_lease_messages_rejected += 1
+        await self.send_error(client, code, detail, channel="attention_events")
+
+    async def _revoke_release_leases_for_client(self, client: ClientConnection, reason: str) -> None:
+        now = asyncio.get_running_loop().time()
+        for lease in self.release_browser_leases.values():
+            if lease.active and lease.browser_client is client:
+                lease.active = False
+                lease.revoked_reason = reason
+                lease.last_renewed_at = now
+                if lease.authority_publisher in self.clients:
+                    await self.send(lease.authority_publisher, {
+                        "type": "release_lease_state",
+                        "state": "REVOKED",
+                        "reason_code": reason,
+                        "release_lease_id": lease.release_lease_id,
+                        "release_lease_generation": lease.release_lease_generation,
+                        "release_browser_instance_id": lease.release_browser_instance_id,
+                        "release_page": lease.release_page,
+                        "release_surface": lease.release_surface,
+                        "session_date_mt": lease.session_date_mt,
+                        "server_ts": utc_now(),
+                    })
+
+    async def release_lease_challenge_create(self, client: ClientConnection, message: Dict[str, Any]) -> None:
+        self._expire_release_state()
+        if not self.lease_authority_key or message.get("publish_key") != self.lease_authority_key:
+            await self._lease_error(client, "UNAUTHORIZED_LEASE_AUTHORITY", "Publish key was missing or invalid.")
+            return
+        challenge_id = str(message.get("challenge_id") or "")
+        salt = str(message.get("challenge_salt") or "")
+        verifier = str(message.get("challenge_verifier_sha256") or "").lower()
+        session = str(message.get("session_date_mt") or "")
+        page = str(message.get("release_page") or "")
+        surface = str(message.get("release_surface") or "")
+        role = str(message.get("role") or "")
+        if not all((challenge_id, salt, session, page, surface)) or role != "LOCAL_OPERATOR" or not self._valid_sha256(verifier):
+            await self._lease_error(client, "MALFORMED_LEASE_CHALLENGE", "Challenge scope, LOCAL_OPERATOR role, and verifier are required.")
+            return
+        now = asyncio.get_running_loop().time()
+        for lease in self.release_browser_leases.values():
+            if lease.active and lease.release_page == page and lease.release_surface == surface and lease.session_date_mt != session:
+                lease.active = False
+                lease.revoked_reason = "SESSION_ROLLOVER"
+        challenge = ReleaseLeaseChallenge(challenge_id, salt, verifier, session, page, surface, role, client, now, now + RELEASE_CHALLENGE_TTL_SECONDS)
+        self.release_lease_challenges[challenge_id] = challenge
+        self.diagnostics.release_challenges_created += 1
+        await self.send(client, {"type": "release_lease_challenge_create_ack", "challenge_id": challenge_id, "expires_in_seconds": RELEASE_CHALLENGE_TTL_SECONDS, "server_ts": utc_now()})
+        await self.broadcast("attention_events", {"type": "release_lease_challenge", "challenge_id": challenge_id, "challenge_salt": salt, "session_date_mt": session, "release_page": page, "release_surface": surface, "role": role, "expires_in_seconds": RELEASE_CHALLENGE_TTL_SECONDS, "server_ts": utc_now()})
+
+    async def release_lease_acquire(self, client: ClientConnection, message: Dict[str, Any]) -> None:
+        self._expire_release_state()
+        challenge_id = str(message.get("challenge_id") or "")
+        challenge = self.release_lease_challenges.get(challenge_id)
+        response = str(message.get("challenge_response_sha256") or "").lower()
+        session = str(message.get("session_date_mt") or "")
+        page = str(message.get("release_page") or "")
+        surface = str(message.get("release_surface") or "")
+        role = str(message.get("role") or "")
+        browser = str(message.get("release_browser_instance_id") or "")
+        if challenge is None or challenge.consumed:
+            await self._lease_error(client, "LEASE_CHALLENGE_NOT_ACTIVE", "Challenge is missing, expired, or already used.")
+            return
+        if not all((browser, response)) or role != "LOCAL_OPERATOR" or (session, page, surface, role) != (challenge.session_date_mt, challenge.release_page, challenge.release_surface, challenge.role) or not hmac.compare_digest(response, challenge.verifier_sha256):
+            await self._lease_error(client, "LEASE_CHALLENGE_RESPONSE_REJECTED", "Challenge response or exact scope was invalid.")
+            return
+        scope = self._lease_scope(session, page, surface)
+        prior = self.release_browser_leases.get(scope)
+        if prior is not None and prior.active:
+            await self._lease_error(client, "RELEASE_LEASE_ALREADY_HELD", "An active local-operator lease already exists for this scope.")
+            return
+        challenge.consumed = True
+        now = asyncio.get_running_loop().time()
+        token = secrets.token_urlsafe(32)
+        lease = ReleaseBrowserLease(
+            release_lease_id=f"release_lease_{uuid.uuid4().hex}",
+            token_sha256=self._sha256_text(token),
+            release_lease_generation=1,
+            release_browser_instance_id=browser,
+            release_page=page,
+            release_surface=surface,
+            session_date_mt=session,
+            role=role,
+            browser_client=client,
+            authority_publisher=challenge.publisher,
+            acquired_at=now,
+            last_renewed_at=now,
+            expires_at=now + RELEASE_LEASE_TTL_SECONDS,
+        )
+        self.release_browser_leases[scope] = lease
+        self.diagnostics.release_leases_acquired += 1
+        await self.send(client, {"type": "release_lease_grant", "release_lease_id": lease.release_lease_id, "release_lease_generation": 1, "release_browser_instance_id": browser, "release_page": page, "release_surface": surface, "session_date_mt": session, "role": role, "lease_token": token, "heartbeat_seconds": RELEASE_LEASE_HEARTBEAT_SECONDS, "expires_in_seconds": RELEASE_LEASE_TTL_SECONDS, "server_ts": utc_now()})
+        if challenge.publisher in self.clients:
+            await self.send(challenge.publisher, {"type": "release_lease_state", "state": "ACQUIRED", "release_lease_id": lease.release_lease_id, "release_lease_generation": 1, "release_browser_instance_id": browser, "release_page": page, "release_surface": surface, "session_date_mt": session, "role": role, "server_ts": utc_now()})
+
+    def _match_lease_message(self, client: ClientConnection, message: Dict[str, Any], *, allow_disconnected_rebind: bool = False) -> Optional[ReleaseBrowserLease]:
+        self._expire_release_state()
+        scope = self._lease_scope(str(message.get("session_date_mt") or ""), str(message.get("release_page") or ""), str(message.get("release_surface") or ""))
+        lease = self.release_browser_leases.get(scope)
+        token = str(message.get("lease_token") or "")
+        generation = self._safe_int(message.get("release_lease_generation"), default=0)
+        browser = str(message.get("release_browser_instance_id") or "")
+        if lease is None or lease.release_lease_id != str(message.get("release_lease_id") or "") or lease.release_lease_generation != generation or lease.release_browser_instance_id != browser or not token or not hmac.compare_digest(lease.token_sha256, self._sha256_text(token)):
+            return None
+        if allow_disconnected_rebind:
+            if lease.active or lease.revoked_reason != "SOCKET_CLOSED" or lease.browser_client in self.clients:
+                return None
+        elif not lease.active or lease.browser_client is not client:
+            return None
+        return lease
+
+    async def release_lease_heartbeat(self, client: ClientConnection, message: Dict[str, Any]) -> None:
+        lease = self._match_lease_message(client, message)
+        if lease is None:
+            await self._lease_error(client, "RELEASE_LEASE_HEARTBEAT_REJECTED", "Lease identity, generation, token, connection, or expiry was invalid.")
+            return
+        now = asyncio.get_running_loop().time()
+        lease.last_renewed_at = now
+        lease.expires_at = now + RELEASE_LEASE_TTL_SECONDS
+        await self.send(client, {"type": "release_lease_heartbeat_ack", "release_lease_id": lease.release_lease_id, "release_lease_generation": lease.release_lease_generation, "expires_in_seconds": RELEASE_LEASE_TTL_SECONDS, "server_ts": utc_now()})
+
+    async def release_lease_rebind(self, client: ClientConnection, message: Dict[str, Any]) -> None:
+        lease = self._match_lease_message(client, message, allow_disconnected_rebind=True)
+        if lease is None:
+            await self._lease_error(client, "RELEASE_LEASE_REBIND_REJECTED", "Only the disconnected exact browser instance with the active token may rebind.")
+            return
+        now = asyncio.get_running_loop().time()
+        lease.release_lease_generation += 1
+        lease.browser_client = client
+        lease.last_renewed_at = now
+        lease.expires_at = now + RELEASE_LEASE_TTL_SECONDS
+        lease.active = True
+        lease.revoked_reason = ""
+        self.diagnostics.release_leases_rebound += 1
+        await self.send(client, {"type": "release_lease_rebind_ack", "release_lease_id": lease.release_lease_id, "release_lease_generation": lease.release_lease_generation, "release_browser_instance_id": lease.release_browser_instance_id, "expires_in_seconds": RELEASE_LEASE_TTL_SECONDS, "server_ts": utc_now()})
+        if lease.authority_publisher in self.clients:
+            await self.send(lease.authority_publisher, {"type": "release_lease_state", "state": "REBOUND", "release_lease_id": lease.release_lease_id, "release_lease_generation": lease.release_lease_generation, "release_browser_instance_id": lease.release_browser_instance_id, "release_page": lease.release_page, "release_surface": lease.release_surface, "session_date_mt": lease.session_date_mt, "server_ts": utc_now()})
+
+    async def release_lease_release(self, client: ClientConnection, message: Dict[str, Any]) -> None:
+        lease = self._match_lease_message(client, message)
+        if lease is None:
+            await self._lease_error(client, "RELEASE_LEASE_RELEASE_REJECTED", "Only the exact active lease holder may release.")
+            return
+        lease.active = False
+        lease.revoked_reason = "EXPLICIT_RELEASE"
+        self.diagnostics.release_leases_released += 1
+        await self.send(client, {"type": "release_lease_release_ack", "release_lease_id": lease.release_lease_id, "release_lease_generation": lease.release_lease_generation, "server_ts": utc_now()})
+        if lease.authority_publisher in self.clients:
+            await self.send(lease.authority_publisher, {"type": "release_lease_state", "state": "RELEASED", "reason_code": "EXPLICIT_RELEASE", "release_lease_id": lease.release_lease_id, "release_lease_generation": lease.release_lease_generation, "release_browser_instance_id": lease.release_browser_instance_id, "release_page": lease.release_page, "release_surface": lease.release_surface, "session_date_mt": lease.session_date_mt, "server_ts": utc_now()})
 
     async def render_ack(
         self,
@@ -471,6 +923,45 @@ class WebSocketTransportServer:
             )
             return
 
+        lease: Optional[ReleaseBrowserLease] = None
+        if pending.release_lease_required:
+            acknowledgement_age = asyncio.get_running_loop().time() - pending.created_at
+            if acknowledgement_age > RELEASE_RENDER_ACK_DEADLINE_SECONDS:
+                self.diagnostics.render_acks_rejected += 1
+                self.diagnostics.lease_render_acks_rejected += 1
+                await self.send_error(
+                    client,
+                    "RENDER_ACK_LEASE_DEADLINE",
+                    "Lease-required acknowledgement exceeded the 650 ms release deadline and cannot authorize audio.",
+                    channel=channel or None,
+                )
+                return
+            lease_message = {
+                "session_date_mt": message.get("session_date_mt"),
+                "release_page": message.get("release_page"),
+                "release_surface": message.get("release_surface"),
+                "release_lease_id": message.get("release_lease_id"),
+                "release_lease_generation": message.get("release_lease_generation"),
+                "release_browser_instance_id": message.get("release_browser_instance_id"),
+                "lease_token": message.get("lease_token"),
+            }
+            lease = self._match_lease_message(client, lease_message)
+            exact_presentation = (
+                str(message.get("session_date_mt") or "") == pending.session_date_mt
+                and str(message.get("release_page") or "") == pending.release_page
+                and str(message.get("release_surface") or "") == pending.release_surface
+                and str(message.get("canonical_payload_hash") or "") == pending.canonical_payload_hash
+                and str(message.get("unified_event_id") or "") == pending.unified_event_id
+                and str(message.get("renderer_version") or "") == pending.renderer_version
+                and self._safe_int(message.get("presentation_attempt"), default=0) == pending.presentation_attempt
+                and phase2_timestamp(message.get("dom_committed_ts")) is not None
+            )
+            if lease is None or not exact_presentation:
+                self.diagnostics.render_acks_rejected += 1
+                self.diagnostics.lease_render_acks_rejected += 1
+                await self.send_error(client, "RENDER_ACK_LEASE_REJECTED", "Exact active lease and complete PresentationIdentity are required; pending acknowledgement remains available.", channel=channel or None)
+                return
+
         acknowledgement = {
             "type": "render_ack",
             "channel": channel,
@@ -478,10 +969,21 @@ class WebSocketTransportServer:
             "source_event_id": source_event_id,
             "surface": surface,
             "session_date": message.get("session_date"),
+            "session_date_mt": message.get("session_date_mt"),
             "dom_committed_ts": message.get("dom_committed_ts"),
             "browser_received_ts": message.get("browser_received_ts"),
             "server_received_ts": message.get("server_received_ts"),
             "row_state": message.get("row_state"),
+            "unified_event_id": message.get("unified_event_id"),
+            "canonical_payload_hash": message.get("canonical_payload_hash"),
+            "release_lease_validated": bool(lease),
+            "release_lease_id": lease.release_lease_id if lease else None,
+            "release_lease_generation": lease.release_lease_generation if lease else None,
+            "release_browser_instance_id": lease.release_browser_instance_id if lease else message.get("release_browser_instance_id"),
+            "release_page": lease.release_page if lease else message.get("release_page"),
+            "release_surface": lease.release_surface if lease else message.get("release_surface"),
+            "renderer_version": message.get("renderer_version"),
+            "presentation_attempt": message.get("presentation_attempt"),
             "server_ts": utc_now(),
         }
         await self.send(pending.publisher, acknowledgement)
@@ -496,6 +998,8 @@ class WebSocketTransportServer:
         )
         pending.dom_committed = True
         self.diagnostics.render_acks_forwarded += 1
+        if lease is not None:
+            self.diagnostics.lease_render_acks_forwarded += 1
 
     async def render_dwell_ack(
         self,
@@ -579,7 +1083,7 @@ class WebSocketTransportServer:
         source_id = message.get("source_event_id") or None
         unified_id = message.get("unified_event_id") or source_id
         material = {"receipt_type": receipt_type, "session_date": str(message.get("session_date") or utc_now()[:10]), "writer": PHASE2_TRANSPORT_VERSION, "source_event_id": source_id, "unified_event_id": unified_id, "surface": message.get("surface"), "browser_instance_id": message.get("browser_instance_id"), "payload_hash": message.get("payload_hash"), "timestamps": timestamps}
-        return {"schema_version": PHASE2_RECEIPT_SCHEMA_VERSION, "receipt_type": receipt_type, "receipt_id": "lifecycle_receipt_v2_" + hashlib.sha256(self._phase2_canonical_json(material).encode("utf-8")).hexdigest(), "session_date": material["session_date"], "writer": PHASE2_TRANSPORT_VERSION, "writer_version": PHASE2_TRANSPORT_VERSION, "process_id": os.getpid(), "source_file_sha256": self.source_file_sha256, "source_event_id": source_id, "unified_event_id": unified_id, "lane": self._phase2_lane(str(message.get("channel") or ""), str(message.get("alert_class") or "")), "symbol": message.get("symbol"), "tier2_cycle": message.get("tier2_cycle"), "jd_cycle": message.get("jd_cycle"), "payload_hash": message.get("payload_hash") or None, "transport_sequence": message.get("transport_sequence"), "page": message.get("page") or None, "surface": message.get("surface") or None, "browser_instance_id": message.get("browser_instance_id") or None, "source_offset": None, "prior_source_offset": None, "timestamps": timestamps, "result": result, "reason_code": reason_code, "server_instance_id": self.server_instance_id, "renderer_version": message.get("renderer_version"), "controller_version": message.get("controller_version")}
+        return {"schema_version": PHASE2_RECEIPT_SCHEMA_VERSION, "receipt_type": receipt_type, "receipt_id": "lifecycle_receipt_v2_" + hashlib.sha256(self._phase2_canonical_json(material).encode("utf-8")).hexdigest(), "session_date": material["session_date"], "writer": PHASE2_TRANSPORT_VERSION, "writer_version": PHASE2_TRANSPORT_VERSION, "process_id": os.getpid(), "source_file_sha256": self.source_file_sha256, "source_event_id": source_id, "unified_event_id": unified_id, "lane": self._phase2_lane(str(message.get("channel") or ""), str(message.get("alert_class") or "")), "symbol": message.get("symbol"), "tier2_cycle": message.get("tier2_cycle"), "jd_cycle": message.get("jd_cycle"), "payload_hash": message.get("payload_hash") or None, "transport_sequence": message.get("transport_sequence"), "page": message.get("page") or None, "surface": message.get("surface") or None, "browser_instance_id": message.get("browser_instance_id") or None, "source_offset": None, "prior_source_offset": None, "timestamps": timestamps, "visibility": message.get("visibility") if isinstance(message.get("visibility"), dict) else None, "result": result, "reason_code": reason_code, "server_instance_id": self.server_instance_id, "renderer_version": message.get("renderer_version"), "controller_version": message.get("controller_version")}
 
     async def _record_phase2_receipt(self, receipt: Dict[str, Any]) -> None:
         self.receipt_history.append(receipt)
@@ -712,8 +1216,19 @@ class WebSocketTransportServer:
 
     async def broadcast(self, channel: str, message: Dict[str, Any]) -> None:
         targets = [client for client in self.clients if channel in client.subscribed_channels]
+        encoded: Optional[str] = None
+        if channel == "attention_state_sync":
+            encoded = await asyncio.to_thread(encode, message)
         for client in targets:
-            await self.send(client, message)
+            if encoded is None:
+                await self.send(client, message)
+            else:
+                await self.send_preencoded(client, encoded)
+            await asyncio.sleep(0)
+
+    async def send_preencoded(self, client: ClientConnection, message: str) -> None:
+        await client.websocket.send(message)
+        self.diagnostics.messages_sent += 1
 
     async def send(self, client: ClientConnection, message: Dict[str, Any]) -> None:
         await client.websocket.send(encode(message))
